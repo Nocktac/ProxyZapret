@@ -42,6 +42,8 @@ namespace ProxyZapret
         {
             if (String.IsNullOrWhiteSpace(value)) return "";
             var safe = value;
+            safe = System.Text.RegularExpressions.Regex.Replace(safe, @"\x1B\[[0-9;]*[A-Za-z]", "");
+            safe = System.Text.RegularExpressions.Regex.Replace(safe, @"(?i)\b[A-Z]:\\(?:[^\\\r\n]+\\)*[^\\\r\n\s]+", "[process]");
             safe = System.Text.RegularExpressions.Regex.Replace(safe, @"https?://\S+", "[url]");
             safe = System.Text.RegularExpressions.Regex.Replace(safe, @"(?<![\w])(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?", "[address]");
             safe = System.Text.RegularExpressions.Regex.Replace(safe, @"(?i)\b[a-f0-9]{0,4}:[a-f0-9:]{2,}\b", "[address]");
@@ -311,7 +313,7 @@ namespace ProxyZapret
 
     internal static class UpdateManager
     {
-        private const string CurrentVersion = "0.5.1";
+        private const string CurrentVersion = "0.5.2";
 
         public static string Version
         {
@@ -1386,7 +1388,11 @@ namespace ProxyZapret
             if (state.TryGetValue("lastSubscriptionRefreshUtc", out rawRefresh) && rawRefresh != null)
                 DateTime.TryParse(Convert.ToString(rawRefresh), out lastRefresh);
             var minutes = Convert.ToInt32(settings["subscriptionRefreshMinutes"]);
-            if (DateTime.UtcNow < lastRefresh.ToUniversalTime().AddMinutes(minutes)) return;
+            var cacheIsNewerThanConfig =
+                File.Exists(generatedConfigPath) &&
+                ((File.Exists(cachePath) && File.GetLastWriteTimeUtc(cachePath) > File.GetLastWriteTimeUtc(generatedConfigPath)) ||
+                 (File.Exists(base64CachePath) && File.GetLastWriteTimeUtc(base64CachePath) > File.GetLastWriteTimeUtc(generatedConfigPath)));
+            if (!cacheIsNewerThanConfig && DateTime.UtcNow < lastRefresh.ToUniversalTime().AddMinutes(minutes)) return;
 
             var subscription = LoadSubscription(settings, false);
             var config = BuildConfig(settings, subscription);
@@ -1451,8 +1457,8 @@ namespace ProxyZapret
             controller.CheckConfig(controller.generatedConfigPath);
 
             var managedNodes = controller.GetManagedNodes(subscription);
-            if (managedNodes.Count != 2)
-                throw new InvalidOperationException("Expected two managed Remnawave proxy nodes.");
+            if (managedNodes.Count < 1)
+                throw new InvalidOperationException("Expected at least one managed Remnawave proxy node.");
         }
 
         public static void RunTunnelTest()
@@ -2014,7 +2020,7 @@ namespace ProxyZapret
         {
             var excluded = new[] { "direct", "block", "dns", "selector", "urltest" };
             var nodes = new List<Dictionary<string, object>>();
-            IEnumerable items = preferredUriNodes.Count >= 2
+            IEnumerable items = preferredUriNodes.Count > 0
                 ? (IEnumerable)preferredUriNodes
                 : AsList(subscription["outbounds"]);
             foreach (var item in items)
@@ -2079,7 +2085,30 @@ namespace ProxyZapret
             if (line == null) return;
             lock (logLock)
             {
-                PrivateDiagnostics.Emit(file.Contains("error") ? "core-error" : "core", line);
+                var upper = line.ToUpperInvariant();
+                if (upper.Contains("CONNECTION DOWNLOAD CLOSED") ||
+                    upper.Contains("CONNECTION UPLOAD CLOSED") ||
+                    upper.Contains("FORCIBLY CLOSED BY THE REMOTE HOST") ||
+                    upper.Contains("CONNECTION RESET BY PEER") ||
+                    upper.Contains("USE OF CLOSED NETWORK CONNECTION") ||
+                    upper.Contains("CONTEXT CANCELED") ||
+                    upper.Contains("UNEXPECTED EOF"))
+                    return;
+                if (upper.Contains("ERROR") || upper.Contains("FATAL"))
+                {
+                    PrivateDiagnostics.Emit(
+                        upper.Contains("OUTBOUND/DIRECT") ? "direct-warning" : "core-error",
+                        line
+                    );
+                    return;
+                }
+                if (upper.Contains("WARN"))
+                {
+                    PrivateDiagnostics.Emit("core-warning", line);
+                    return;
+                }
+                if (upper.Contains("URLTEST") || upper.Contains("MANAGED-PRIMARY") || upper.Contains("MANAGED-BACKUP"))
+                    PrivateDiagnostics.Emit("route-status", line);
             }
         }
 
