@@ -1,0 +1,13 @@
+The Zapret 2 IP rules are derived from:
+https://github.com/runetfreedom/russia-v2ray-rules-dat
+
+Source license: GNU General Public License v3.0.
+The generated CIDR and domain lists are included to provide offline first-start coverage.
+
+The dedicated Telegram and WhatsApp profiles were adapted from public Zapret 2
+service presets:
+https://github.com/youtubediscord/zapret
+
+The service IP files contain network routing facts and are maintained separately
+from the executable strategy so they can be updated without mixing Proxy and
+Zapret 2 engines.

@@ -1,5 +1,5 @@
 param(
-    [string] $Version = '0.5.0'
+    [string] $Version = '0.6.0'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -22,7 +22,7 @@ if (-not (Test-Path $productionSettings)) {
     throw "Created $productionSettings. Configure subscriptionUrl before building the installer."
 }
 
-& (Join-Path $PSScriptRoot 'Build-ProxyZapret.ps1')
+& (Join-Path $PSScriptRoot 'Build-ProxyZapret.ps1') -Version $Version
 if ($LASTEXITCODE -ne 0) {
     throw 'Application build failed.'
 }

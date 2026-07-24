@@ -15,7 +15,7 @@ if (-not (Test-Path $productionSettings)) {
     throw "Created $productionSettings. Configure subscriptionUrl before building portable package."
 }
 
-& (Join-Path $PSScriptRoot 'Build-ProxyZapret.ps1')
+& (Join-Path $PSScriptRoot 'Build-ProxyZapret.ps1') -Version $Version
 if ($LASTEXITCODE -ne 0) {
     throw 'Application build failed.'
 }
@@ -29,8 +29,19 @@ Copy-Item -LiteralPath (Join-Path $root 'ProxyZapret.exe') -Destination $stage
 Copy-Item -LiteralPath (Join-Path $root 'ProxyZapret.Updater.exe') -Destination $stage
 Copy-Item -LiteralPath (Join-Path $root 'assets\ProxyZapret.ico') -Destination (Join-Path $stage "ProxyZapret-$Version.ico")
 Copy-Item -LiteralPath (Join-Path $root 'core\sing-box.exe') -Destination (Join-Path $stage 'core')
+Copy-Item -LiteralPath (Join-Path $root 'core\zapret2') -Destination (Join-Path $stage 'core') -Recurse
 Copy-Item -LiteralPath (Join-Path $root 'config\routing-rules.json') -Destination (Join-Path $stage 'config')
 Copy-Item -LiteralPath (Join-Path $root 'config\settings.example.json') -Destination (Join-Path $stage 'config')
+foreach ($name in @(
+    'zapret2-hostlist.txt',
+    'zapret2-ipset.txt',
+    'zapret2-telegram-ipset.txt',
+    'zapret2-whatsapp-ipset.txt',
+    'zapret2-rules-NOTICE.txt',
+    'zapret2-rules-version.txt'
+)) {
+    Copy-Item -LiteralPath (Join-Path $root "config\$name") -Destination (Join-Path $stage 'config')
+}
 Copy-Item -LiteralPath $productionSettings -Destination (Join-Path $stage 'config\settings.local.json')
 
 $readme = @"

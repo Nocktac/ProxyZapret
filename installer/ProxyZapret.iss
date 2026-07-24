@@ -31,8 +31,16 @@ Source: "..\ProxyZapret.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\ProxyZapret.Updater.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\ProxyZapret.ico"; DestDir: "{app}"; DestName: "ProxyZapret-{#MyAppVersion}.ico"; Flags: ignoreversion
 Source: "..\core\sing-box.exe"; DestDir: "{app}\core"; Flags: ignoreversion
+Source: "..\core\zapret2\*"; DestDir: "{app}\core\zapret2"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\config\settings.example.json"; DestDir: "{app}\config"; Flags: ignoreversion
 Source: "..\config\routing-rules.json"; DestDir: "{app}\config"; Flags: ignoreversion
+Source: "..\config\sample-subscription.json"; DestDir: "{app}\config"; Flags: ignoreversion
+Source: "..\config\zapret2-ipset.txt"; DestDir: "{app}\config"; Flags: ignoreversion
+Source: "..\config\zapret2-hostlist.txt"; DestDir: "{app}\config"; Flags: ignoreversion
+Source: "..\config\zapret2-telegram-ipset.txt"; DestDir: "{app}\config"; Flags: ignoreversion
+Source: "..\config\zapret2-whatsapp-ipset.txt"; DestDir: "{app}\config"; Flags: ignoreversion
+Source: "..\config\zapret2-rules-NOTICE.txt"; DestDir: "{app}\config"; Flags: ignoreversion
+Source: "..\config\zapret2-rules-version.txt"; DestDir: "{app}\config"; Flags: ignoreversion
 Source: "..\config\settings.production.json"; DestDir: "{commonappdata}\ProxyZapret\config"; DestName: "settings.local.json"; Flags: onlyifdoesntexist uninsneveruninstall
 
 [InstallDelete]

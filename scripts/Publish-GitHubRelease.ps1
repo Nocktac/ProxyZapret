@@ -18,10 +18,16 @@ if ($LASTEXITCODE -ne 0) {
     throw 'Portable package build failed.'
 }
 
+& (Join-Path $PSScriptRoot 'Build-DataPackage.ps1') -Version $Version
+if ($LASTEXITCODE -ne 0) {
+    throw 'Data package build failed.'
+}
+
 & (Join-Path $PSScriptRoot 'New-UpdateManifest.ps1') `
     -Version $Version `
     -DownloadUrl "$baseUrl/ProxyZapret.exe" `
-    -UpdaterDownloadUrl "$baseUrl/ProxyZapret.Updater.exe"
+    -UpdaterDownloadUrl "$baseUrl/ProxyZapret.Updater.exe" `
+    -DataDownloadUrl "$baseUrl/ProxyZapret-Data-$Version.zip"
 if ($LASTEXITCODE -ne 0) {
     throw 'Update manifest generation failed.'
 }
@@ -31,6 +37,7 @@ $assets = @(
     (Join-Path $root 'ProxyZapret.Updater.exe'),
     (Join-Path $release "ProxyZapret-Setup-$Version.exe"),
     (Join-Path $release "ProxyZapret-Portable-$Version.zip"),
+    (Join-Path $release "ProxyZapret-Data-$Version.zip"),
     (Join-Path $release 'update.json')
 )
 

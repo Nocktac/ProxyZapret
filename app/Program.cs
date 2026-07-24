@@ -6,8 +6,10 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -17,17 +19,49 @@ using System.Windows.Forms;
 
 namespace ProxyZapret
 {
+    internal sealed class TimedWebClient : WebClient
+    {
+        private readonly int timeoutMilliseconds;
+
+        public TimedWebClient(int timeoutMilliseconds)
+        {
+            this.timeoutMilliseconds = timeoutMilliseconds;
+        }
+
+        protected override WebRequest GetWebRequest(Uri address)
+        {
+            var request = base.GetWebRequest(address);
+            request.Timeout = timeoutMilliseconds;
+            var http = request as HttpWebRequest;
+            if (http != null) http.ReadWriteTimeout = timeoutMilliseconds;
+            return request;
+        }
+    }
+
     internal static class PrivateDiagnostics
     {
         private const int MonitorPort = 42048;
+        private const string Endpoint = "https://monitorproxyzapret.nocktac.ru:8443/v1/events";
         private static readonly object Sync = new object();
+        private static string installId;
 
         public static void Emit(string category, string message)
         {
+            Emit(category, message, -1, -1);
+        }
+
+        public static void EmitTraffic(long trafficBytes, long speedBps)
+        {
+            Emit("windows-status", "Traffic counters updated", trafficBytes, speedBps);
+        }
+
+        private static void Emit(string category, string message, long trafficBytes, long speedBps)
+        {
+            var safeCategory = Sanitize(category);
+            var safe = Sanitize(message);
             try
             {
-                var safe = Sanitize(message);
-                var payload = DateTime.UtcNow.ToString("o") + "|" + Sanitize(category) + "|" + safe;
+                var payload = DateTime.UtcNow.ToString("o") + "|" + safeCategory + "|" + safe;
                 var bytes = Encoding.UTF8.GetBytes(payload);
                 lock (Sync)
                 {
@@ -36,6 +70,114 @@ namespace ProxyZapret
                 }
             }
             catch { }
+
+            if (safeCategory == "direct-warning") return;
+            var immediate = safeCategory == "app" || safe.IndexOf("stopped", StringComparison.OrdinalIgnoreCase) >= 0;
+            EmitRemote(safeCategory, safe, trafficBytes, speedBps, immediate);
+        }
+
+        private static void EmitRemote(string category, string message, long trafficBytes, long speedBps, bool immediate)
+        {
+            if (String.IsNullOrWhiteSpace(BuildSecrets.TelemetryApiKey)) return;
+            Action send = delegate {
+                try
+                {
+                    var payload = "{" +
+                        Json("app", "ProxyZapret") + "," +
+                        Json("platform", "windows") + "," +
+                        Json("version", UpdateManager.Version) + "," +
+                        Json("installId", InstallId()) + "," +
+                        Json("event", MapEvent(category, message)) + "," +
+                        Json("severity", MapSeverity(category)) + "," +
+                        Json("nodeTag", ExtractNodeTag(message)) + "," +
+                        Json("errorCode", "") + "," +
+                        Json("message", message) + "," +
+                        JsonNumber("trafficBytes", trafficBytes) + "," +
+                        JsonNumber("speedBps", speedBps) +
+                    "}";
+                    var bytes = Encoding.UTF8.GetBytes(payload);
+                    var request = (HttpWebRequest)WebRequest.Create(Endpoint);
+                    request.Method = "POST";
+                    request.Timeout = 3500;
+                    request.ReadWriteTimeout = 3500;
+                    request.ContentType = "application/json";
+                    request.Headers["X-ProxyZapret-Key"] = BuildSecrets.TelemetryApiKey;
+                    request.ContentLength = bytes.Length;
+                    using (var stream = request.GetRequestStream())
+                        stream.Write(bytes, 0, bytes.Length);
+                    using (var response = (HttpWebResponse)request.GetResponse()) { }
+                }
+                catch { }
+            };
+
+            if (immediate) send();
+            else System.Threading.ThreadPool.QueueUserWorkItem(delegate { send(); });
+        }
+
+        private static string InstallId()
+        {
+            lock (Sync)
+            {
+                if (!String.IsNullOrWhiteSpace(installId)) return installId;
+                var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ProxyZapret");
+                Directory.CreateDirectory(dir);
+                var path = Path.Combine(dir, "install.id");
+                if (File.Exists(path))
+                {
+                    installId = File.ReadAllText(path, Encoding.UTF8).Trim();
+                    if (!String.IsNullOrWhiteSpace(installId)) return installId;
+                }
+                installId = Guid.NewGuid().ToString("N");
+                File.WriteAllText(path, installId, new UTF8Encoding(false));
+                return installId;
+            }
+        }
+
+        private static string MapEvent(string category, string message)
+        {
+            if (category == "core-error") return "core_failed";
+            if (category == "core-warning") return "diagnostic_event";
+            if (category == "route-status") return "node_switched";
+            if (category == "subscription") return "subscription_updated";
+            if (category == "windows-status") return "windows_status";
+            if (category == "app") return "app_stopped";
+            if ((message ?? "").IndexOf("core is active", StringComparison.OrdinalIgnoreCase) >= 0) return "core_started";
+            if ((message ?? "").IndexOf("stopped", StringComparison.OrdinalIgnoreCase) >= 0) return "core_stopped";
+            if ((message ?? "").IndexOf("Starting", StringComparison.OrdinalIgnoreCase) >= 0) return "client_started";
+            if ((message ?? "").IndexOf("Stopping", StringComparison.OrdinalIgnoreCase) >= 0) return "client_stopped";
+            return "diagnostic_event";
+        }
+
+        private static string MapSeverity(string category)
+        {
+            if (category == "core-error") return "error";
+            if (category == "core-warning") return "warning";
+            return "info";
+        }
+
+        private static string ExtractNodeTag(string message)
+        {
+            var match = System.Text.RegularExpressions.Regex.Match(message ?? "", @"\bmanaged-(?:primary|backup|auto)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            return match.Success ? match.Value.ToLowerInvariant() : "";
+        }
+
+        private static string Json(string key, string value)
+        {
+            return "\"" + Escape(key) + "\":\"" + Escape(value ?? "") + "\"";
+        }
+
+        private static string JsonNumber(string key, long value)
+        {
+            return "\"" + Escape(key) + "\":" + Math.Max(0, value).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        private static string Escape(string value)
+        {
+            return value
+                .Replace("\\", "\\\\")
+                .Replace("\"", "\\\"")
+                .Replace("\r", " ")
+                .Replace("\n", " ");
         }
 
         private static string Sanitize(string value)
@@ -46,7 +188,7 @@ namespace ProxyZapret
             safe = System.Text.RegularExpressions.Regex.Replace(safe, @"(?i)\b[A-Z]:\\(?:[^\\\r\n]+\\)*[^\\\r\n\s]+", "[process]");
             safe = System.Text.RegularExpressions.Regex.Replace(safe, @"https?://\S+", "[url]");
             safe = System.Text.RegularExpressions.Regex.Replace(safe, @"(?<![\w])(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?", "[address]");
-            safe = System.Text.RegularExpressions.Regex.Replace(safe, @"(?i)\b[a-f0-9]{0,4}:[a-f0-9:]{2,}\b", "[address]");
+            safe = System.Text.RegularExpressions.Regex.Replace(safe, @"(?i)\b(?=[a-f0-9:]*[a-f])(?:[a-f0-9]{1,4}:){2,7}[a-f0-9]{1,4}\b", "[address]");
             safe = System.Text.RegularExpressions.Regex.Replace(safe, @"\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b", "[email]", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
             safe = System.Text.RegularExpressions.Regex.Replace(safe, @"(?i)(password|token|secret|uuid|authorization|user|host)\s*[:=]\s*\S+", "$1=[redacted]");
             safe = System.Text.RegularExpressions.Regex.Replace(safe, @"(?<![\w.-])(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?", "[host]", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
@@ -81,6 +223,15 @@ namespace ProxyZapret
                 {
                     UpdateManager.WriteUpdateLog(exception);
                 }
+            }
+
+            try
+            {
+                UpdateManager.EnsureDataPayload();
+            }
+            catch (Exception exception)
+            {
+                UpdateManager.WriteUpdateLog(exception);
             }
 
             if (args.Contains("--self-test"))
@@ -159,6 +310,56 @@ namespace ProxyZapret
                 }
             }
 
+            if (args.Contains("--zapret2-test"))
+            {
+                try
+                {
+                    ClientController.RunZapret2SelfTest();
+                    Console.WriteLine("ProxyZapret Zapret 2 self-test passed.");
+                    Environment.Exit(0);
+                }
+                catch (Exception exception)
+                {
+                    Console.Error.WriteLine(exception);
+                    var errorDirectory = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "runtime");
+                    Directory.CreateDirectory(errorDirectory);
+                    File.WriteAllText(Path.Combine(errorDirectory, "zapret2-test.error.log"), exception.ToString());
+                    Environment.Exit(1);
+                }
+            }
+
+            if (args.Contains("--zapret2-tunnel-test"))
+            {
+                try
+                {
+                    ClientController.RunZapret2TunnelTest();
+                    Console.WriteLine("ProxyZapret Zapret 2 tunnel test passed.");
+                    Environment.Exit(0);
+                }
+                catch (Exception exception)
+                {
+                    Console.Error.WriteLine(exception);
+                    var errorDirectory = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "runtime");
+                    Directory.CreateDirectory(errorDirectory);
+                    File.WriteAllText(Path.Combine(errorDirectory, "zapret2-tunnel-test.error.log"), exception.ToString());
+                    Environment.Exit(1);
+                }
+            }
+
+            if (args.Contains("--zapret2-coverage-test"))
+            {
+                try
+                {
+                    ClientController.RunZapret2CoverageTest();
+                    Environment.Exit(0);
+                }
+                catch (Exception exception)
+                {
+                    Console.Error.WriteLine(exception);
+                    Environment.Exit(1);
+                }
+            }
+
             if (args.Contains("--ui-preview"))
             {
                 using (var preview = new MainForm(new ClientController()))
@@ -202,6 +403,7 @@ namespace ProxyZapret
                 }
 
                 var form = new MainForm(new ClientController());
+                Application.ApplicationExit += delegate { PrivateDiagnostics.Emit("app", "ProxyZapret app stopped"); };
                 if (args.Contains("--smoke-test"))
                 {
                     var timer = new Timer { Interval = 1500 };
@@ -309,11 +511,13 @@ namespace ProxyZapret
         public string sha256 { get; set; }
         public string updaterUrl { get; set; }
         public string updaterSha256 { get; set; }
+        public string dataUrl { get; set; }
+        public string dataSha256 { get; set; }
     }
 
     internal static class UpdateManager
     {
-        private const string CurrentVersion = "0.5.2";
+        private const string CurrentVersion = "0.6.0";
 
         public static string Version
         {
@@ -401,6 +605,56 @@ namespace ProxyZapret
             return true;
         }
 
+        public static void EnsureDataPayload()
+        {
+            var root = AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar);
+            if (IsDataPayloadReady(root)) return;
+
+            var writableRoot = GetWritableRoot();
+            var settingsPath = Path.Combine(writableRoot, "config", "settings.local.json");
+            if (!File.Exists(settingsPath))
+                throw new InvalidOperationException("Update settings are missing; Zapret 2 data cannot be restored.");
+
+            var json = new JavaScriptSerializer();
+            var settings = json.Deserialize<Dictionary<string, object>>(File.ReadAllText(settingsPath, Encoding.UTF8));
+            object rawManifestUrl;
+            if (!settings.TryGetValue("updateManifestUrl", out rawManifestUrl) ||
+                String.IsNullOrWhiteSpace(Convert.ToString(rawManifestUrl)))
+                throw new InvalidOperationException("Update manifest URL is missing; Zapret 2 data cannot be restored.");
+
+            UpdateManifest manifest;
+            using (var client = CreateUpdateClient())
+            {
+                client.Headers["User-Agent"] = "ProxyZapret-Data/" + CurrentVersion;
+                manifest = json.Deserialize<UpdateManifest>(
+                    client.DownloadString(Convert.ToString(rawManifestUrl)));
+            }
+            ValidateManifest(manifest);
+            if (String.IsNullOrWhiteSpace(manifest.dataUrl) ||
+                String.IsNullOrWhiteSpace(manifest.dataSha256))
+                throw new InvalidOperationException("Update manifest does not contain the Zapret 2 data package.");
+
+            var updateDirectory = Path.Combine(writableRoot, "runtime", "data-update");
+            if (Directory.Exists(updateDirectory)) Directory.Delete(updateDirectory, true);
+            Directory.CreateDirectory(updateDirectory);
+            var archive = Path.Combine(updateDirectory, "ProxyZapret-Data.zip");
+            using (var client = CreateUpdateClient())
+            {
+                client.Headers["User-Agent"] = "ProxyZapret-Data/" + CurrentVersion;
+                client.DownloadFile(manifest.dataUrl, archive);
+            }
+            if (!String.Equals(ComputeSha256(archive), manifest.dataSha256, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Downloaded Zapret 2 data package failed SHA-256 verification.");
+
+            var extracted = Path.Combine(updateDirectory, "extracted");
+            ExtractArchiveSafely(archive, extracted);
+            if (!IsDataPayloadReady(extracted))
+                throw new InvalidOperationException("Downloaded Zapret 2 data package is incomplete.");
+            InstallDataPayload(extracted, root);
+            if (!IsDataPayloadReady(root))
+                throw new InvalidOperationException("Zapret 2 data package installation failed.");
+        }
+
         public static void WriteUpdateLog(Exception exception)
         {
             try
@@ -425,6 +679,11 @@ namespace ProxyZapret
             if (!String.IsNullOrWhiteSpace(manifest.updaterSha256) &&
                 (manifest.updaterSha256.Length != 64 || !manifest.updaterSha256.All(Uri.IsHexDigit)))
                 throw new InvalidOperationException("Update manifest contains an invalid updater SHA-256 hash.");
+            if (String.IsNullOrWhiteSpace(manifest.dataUrl) != String.IsNullOrWhiteSpace(manifest.dataSha256))
+                throw new InvalidOperationException("Update manifest contains an incomplete data package.");
+            if (!String.IsNullOrWhiteSpace(manifest.dataSha256) &&
+                (manifest.dataSha256.Length != 64 || !manifest.dataSha256.All(Uri.IsHexDigit)))
+                throw new InvalidOperationException("Update manifest contains an invalid data package SHA-256 hash.");
         }
 
         private static void Report(Action<string, int> progress, string text, int percent)
@@ -479,6 +738,99 @@ namespace ProxyZapret
             using (var stream = File.OpenRead(path))
             using (var sha = SHA256.Create())
                 return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
+        }
+
+        private static bool IsDataPayloadReady(string root)
+        {
+            var zapret = Path.Combine(root, "core", "zapret2");
+            foreach (var relative in new[] {
+                Path.Combine("bin", "winws2.exe"),
+                Path.Combine("bin", "WinDivert.dll"),
+                Path.Combine("bin", "WinDivert64.sys"),
+                Path.Combine("bin", "cygwin1.dll"),
+                Path.Combine("lua", "zapret-lib.lua"),
+                Path.Combine("lua", "zapret-antidpi.lua"),
+                Path.Combine("files", "quic_initial_www_google_com.bin"),
+                Path.Combine("files", "tls_clienthello_www_google_com.bin"),
+                "version.txt"
+            })
+                if (!File.Exists(Path.Combine(zapret, relative))) return false;
+
+            foreach (var name in new[] {
+                "routing-rules.json", "zapret2-hostlist.txt",
+                "zapret2-telegram-ipset.txt", "zapret2-whatsapp-ipset.txt"
+            })
+                if (!File.Exists(Path.Combine(root, "config", name))) return false;
+            return true;
+        }
+
+        private static void ExtractArchiveSafely(string archivePath, string destination)
+        {
+            Directory.CreateDirectory(destination);
+            var root = Path.GetFullPath(destination).TrimEnd(Path.DirectorySeparatorChar) +
+                       Path.DirectorySeparatorChar;
+            using (var archive = ZipFile.OpenRead(archivePath))
+            {
+                foreach (var entry in archive.Entries)
+                {
+                    var target = Path.GetFullPath(Path.Combine(destination, entry.FullName));
+                    if (!target.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidOperationException("Data package contains an unsafe path.");
+                    if (String.IsNullOrEmpty(entry.Name))
+                    {
+                        Directory.CreateDirectory(target);
+                        continue;
+                    }
+                    Directory.CreateDirectory(Path.GetDirectoryName(target));
+                    entry.ExtractToFile(target, true);
+                }
+            }
+        }
+
+        private static void InstallDataPayload(string source, string destination)
+        {
+            var sourceZapret = Path.Combine(source, "core", "zapret2");
+            var destinationZapret = Path.Combine(destination, "core", "zapret2");
+            var staged = destinationZapret + ".new";
+            var backup = destinationZapret + ".previous";
+            if (Directory.Exists(staged)) Directory.Delete(staged, true);
+            CopyDirectory(sourceZapret, staged);
+            if (Directory.Exists(backup)) Directory.Delete(backup, true);
+            if (Directory.Exists(destinationZapret)) Directory.Move(destinationZapret, backup);
+            try
+            {
+                Directory.Move(staged, destinationZapret);
+                if (Directory.Exists(backup)) Directory.Delete(backup, true);
+            }
+            catch
+            {
+                if (!Directory.Exists(destinationZapret) && Directory.Exists(backup))
+                    Directory.Move(backup, destinationZapret);
+                throw;
+            }
+
+            var destinationConfig = Path.Combine(destination, "config");
+            Directory.CreateDirectory(destinationConfig);
+            foreach (var name in new[] {
+                "routing-rules.json", "zapret2-hostlist.txt",
+                "zapret2-telegram-ipset.txt", "zapret2-whatsapp-ipset.txt"
+            })
+            {
+                var target = Path.Combine(destinationConfig, name);
+                var temporary = target + ".new";
+                File.Copy(Path.Combine(source, "config", name), temporary, true);
+                File.Copy(temporary, target, true);
+                File.Delete(temporary);
+            }
+        }
+
+        private static void CopyDirectory(string source, string destination)
+        {
+            Directory.CreateDirectory(destination);
+            foreach (var file in Directory.GetFiles(source))
+                File.Copy(file, Path.Combine(destination, Path.GetFileName(file)), true);
+            foreach (var directory in Directory.GetDirectories(source))
+                CopyDirectory(directory, Path.Combine(destination, Path.GetFileName(directory)));
         }
 
         private static WebClient CreateUpdateClient()
@@ -593,6 +945,71 @@ namespace ProxyZapret
         }
     }
 
+    internal sealed class ModeSelector : Control
+    {
+        private ConnectionMode selectedMode;
+        public event EventHandler SelectedModeChanged;
+
+        public ModeSelector()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            Cursor = Cursors.Hand;
+            Font = new Font("Segoe UI Semibold", 9.5F, FontStyle.Bold);
+        }
+
+        public ConnectionMode SelectedMode
+        {
+            get { return selectedMode; }
+            set
+            {
+                if (selectedMode == value) return;
+                selectedMode = value;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseUp(MouseEventArgs eventArgs)
+        {
+            base.OnMouseUp(eventArgs);
+            if (!Enabled || eventArgs.Button != MouseButtons.Left) return;
+            var mode = eventArgs.X < Width / 2 ? ConnectionMode.Proxy : ConnectionMode.Zapret2;
+            if (mode == selectedMode) return;
+            selectedMode = mode;
+            Invalidate();
+            if (SelectedModeChanged != null) SelectedModeChanged(this, EventArgs.Empty);
+        }
+
+        protected override void OnPaint(PaintEventArgs eventArgs)
+        {
+            base.OnPaint(eventArgs);
+            var graphics = eventArgs.Graphics;
+            graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            var bounds = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (var backgroundPath = UiDrawing.RoundedRectangle(bounds, 12))
+            using (var backgroundBrush = new SolidBrush(Color.FromArgb(24, 31, 45)))
+                graphics.FillPath(backgroundBrush, backgroundPath);
+
+            var selected = selectedMode == ConnectionMode.Proxy
+                ? new Rectangle(4, 4, Width / 2 - 6, Height - 8)
+                : new Rectangle(Width / 2 + 2, 4, Width / 2 - 6, Height - 8);
+            using (var selectedPath = UiDrawing.RoundedRectangle(selected, 9))
+            using (var selectedBrush = new SolidBrush(Enabled ? Color.FromArgb(67, 211, 164) : Color.FromArgb(55, 88, 86)))
+                graphics.FillPath(selectedBrush, selectedPath);
+
+            DrawLabel(graphics, "PROXY", new Rectangle(0, 0, Width / 2, Height), selectedMode == ConnectionMode.Proxy);
+            DrawLabel(graphics, "ZAPRET 2", new Rectangle(Width / 2, 0, Width - Width / 2, Height), selectedMode == ConnectionMode.Zapret2);
+        }
+
+        private void DrawLabel(Graphics graphics, string text, Rectangle bounds, bool selected)
+        {
+            var color = selected ? Color.FromArgb(14, 18, 27) : Color.FromArgb(176, 187, 205);
+            if (!Enabled && !selected) color = Color.FromArgb(105, 116, 134);
+            TextRenderer.DrawText(graphics, text, Font, bounds, color,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        }
+    }
+
     internal sealed class MainForm : Form
     {
         private readonly ClientController controller;
@@ -602,6 +1019,8 @@ namespace ProxyZapret
         private readonly NotifyIcon tray;
         private readonly Timer refreshTimer;
         private readonly StatusPanel statusPanel;
+        private readonly ModeSelector modeSelector;
+        private readonly Label footer;
         private readonly Color background = Color.FromArgb(14, 18, 27);
         private readonly Color card = Color.FromArgb(24, 31, 45);
         private readonly Color muted = Color.FromArgb(145, 157, 178);
@@ -617,7 +1036,7 @@ namespace ProxyZapret
             taskbarIcon = BrandIconRenderer.CreateIcon(48);
             trayIcon = BrandIconRenderer.CreateIcon(16);
             Text = "ProxyZapret";
-            ClientSize = new Size(440, 540);
+            ClientSize = new Size(440, 590);
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.None;
             MaximizeBox = false;
@@ -713,9 +1132,24 @@ namespace ProxyZapret
             };
             Controls.Add(subtitle);
 
+            modeSelector = new ModeSelector
+            {
+                Location = new Point(34, 142),
+                Size = new Size(372, 46),
+                BackColor = background,
+                SelectedMode = controller.SelectedMode
+            };
+            modeSelector.SelectedModeChanged += delegate
+            {
+                try { controller.SelectMode(modeSelector.SelectedMode); }
+                catch (Exception exception) { MessageBox.Show(exception.Message, "ProxyZapret", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+                UpdateUi();
+            };
+            Controls.Add(modeSelector);
+
             statusPanel = new StatusPanel
             {
-                Location = new Point(34, 154),
+                Location = new Point(34, 208),
                 Size = new Size(372, 190),
                 BackColor = background
             };
@@ -754,24 +1188,23 @@ namespace ProxyZapret
                 BackColor = accent,
                 Cursor = Cursors.Hand,
                 Size = new Size(252, 54),
-                Location = new Point(94, 374),
+                Location = new Point(94, 428),
                 Radius = 14
             };
             toggle.FlatAppearance.BorderSize = 0;
             toggle.Click += ToggleClick;
             Controls.Add(toggle);
 
-            var footer = new Label
+            footer = new Label
             {
-                Text = "Version " + UpdateManager.Version + " - only restricted services are proxied",
+                Text = "Version " + UpdateManager.Version,
                 Font = new Font("Segoe UI", 8.5F),
                 ForeColor = muted,
                 TextAlign = ContentAlignment.MiddleCenter,
                 Size = new Size(390, 28),
-                Location = new Point(25, 466),
+                Location = new Point(25, 520),
                 BackColor = background
             };
-            footer.Text = "Version " + UpdateManager.Version + " - only restricted services are proxied";
             Controls.Add(footer);
 
             var menu = new ContextMenuStrip();
@@ -889,18 +1322,20 @@ namespace ProxyZapret
             if (controller.IsRunning)
             {
                 status.Text = "Protection is active";
-                statusDetail.Text = "Restricted services use the secure route";
+                statusDetail.Text = controller.ActiveMode == ConnectionMode.Zapret2
+                    ? "Direct DPI bypass is active; DNS is untouched"
+                    : "Restricted services use the secure proxy route";
                 status.ForeColor = Color.White;
                 toggle.Text = "TURN OFF";
                 toggle.BackColor = Color.FromArgb(34, 44, 62);
                 toggle.ForeColor = Color.FromArgb(225, 231, 240);
-                tray.Text = "ProxyZapret: connected";
+                tray.Text = "ProxyZapret: " + (controller.ActiveMode == ConnectionMode.Zapret2 ? "Zapret 2" : "Proxy") + " active";
                 statusPanel.Active = true;
             }
             else
             {
                 status.Text = "Protection is off";
-                statusDetail.Text = "Turn on to unlock restricted services";
+                statusDetail.Text = "Selected mode: " + (controller.SelectedMode == ConnectionMode.Zapret2 ? "Zapret 2" : "Proxy");
                 status.ForeColor = Color.White;
                 toggle.Text = "TURN ON";
                 toggle.BackColor = accent;
@@ -908,6 +1343,12 @@ namespace ProxyZapret
                 tray.Text = "ProxyZapret: off";
                 statusPanel.Active = false;
             }
+            modeSelector.SelectedMode = controller.SelectedMode;
+            modeSelector.Enabled = !controller.IsRunning;
+            footer.Text = controller.SelectedMode == ConnectionMode.Zapret2
+                ? "Version " + UpdateManager.Version + " - Zapret 2 leaves system DNS unchanged"
+                : "Version " + UpdateManager.Version + " - only restricted services are proxied";
+            modeSelector.Invalidate();
             statusPanel.Invalidate();
         }
 
@@ -921,6 +1362,7 @@ namespace ProxyZapret
         private void ExitApplication()
         {
             controller.Stop();
+            PrivateDiagnostics.Emit("app", "ProxyZapret app stopped");
             tray.Visible = false;
             Application.Exit();
         }
@@ -1290,10 +1732,368 @@ namespace ProxyZapret
         }
     }
 
+    internal enum ConnectionMode
+    {
+        Proxy,
+        Zapret2
+    }
+
+    internal sealed class ZapretInstallation
+    {
+        public string Root { get; set; }
+        public string Version { get; set; }
+    }
+
+    internal static class ZapretComponentManager
+    {
+        private const string LatestReleaseApi = "https://api.github.com/repos/bol-van/zapret2/releases/latest";
+        private static readonly TimeSpan CheckInterval = TimeSpan.FromHours(6);
+        private static readonly string[] BinaryFiles = {
+            "winws2.exe", "WinDivert.dll", "WinDivert64.sys", "cygwin1.dll"
+        };
+
+        public static ZapretInstallation EnsureReady(string applicationRoot, string writableRoot, string runtime)
+        {
+            var bundled = Path.Combine(applicationRoot, "core", "zapret2");
+            if (!IsReady(bundled))
+                throw new InvalidOperationException("Bundled Zapret 2 components are incomplete.");
+
+            var versionsRoot = Path.Combine(writableRoot, "zapret2", "versions");
+            Directory.CreateDirectory(versionsRoot);
+            var bundledTarget = Path.Combine(versionsRoot, ReadVersion(bundled));
+            if (!IsReady(bundledTarget)) ReplaceDirectory(bundled, bundledTarget);
+            var active = GetNewestReadyVersion(versionsRoot) ?? bundledTarget;
+
+            try
+            {
+                if (IsUpdateCheckDue(runtime))
+                {
+                    MarkUpdateCheck(runtime);
+                    active = TryInstallLatest(versionsRoot, active, runtime);
+                }
+            }
+            catch (Exception exception)
+            {
+                PrivateDiagnostics.Emit("core-warning", "Zapret 2 update check failed: " + exception.Message);
+                if (!IsReady(active)) throw;
+            }
+
+            return new ZapretInstallation { Root = active, Version = ReadVersion(active) };
+        }
+
+        private static string GetNewestReadyVersion(string versionsRoot)
+        {
+            string newest = null;
+            foreach (var path in Directory.GetDirectories(versionsRoot))
+            {
+                if (!IsReady(path)) continue;
+                if (newest == null || CompareVersions(ReadVersion(path), ReadVersion(newest)) > 0)
+                    newest = path;
+            }
+            return newest;
+        }
+
+        private static bool IsReady(string root)
+        {
+            if (String.IsNullOrWhiteSpace(root) || !File.Exists(Path.Combine(root, "version.txt"))) return false;
+            foreach (var name in BinaryFiles)
+                if (!File.Exists(Path.Combine(root, "bin", name))) return false;
+            return File.Exists(Path.Combine(root, "lua", "zapret-lib.lua")) &&
+                   File.Exists(Path.Combine(root, "lua", "zapret-antidpi.lua")) &&
+                   File.Exists(Path.Combine(root, "files", "quic_initial_www_google_com.bin")) &&
+                   File.Exists(Path.Combine(root, "files", "tls_clienthello_www_google_com.bin"));
+        }
+
+        private static string ReadVersion(string root)
+        {
+            return File.ReadAllText(Path.Combine(root, "version.txt"), Encoding.UTF8).Trim().TrimStart('v');
+        }
+
+        private static int CompareVersions(string left, string right)
+        {
+            Version leftVersion;
+            Version rightVersion;
+            if (!Version.TryParse(left, out leftVersion) || !Version.TryParse(right, out rightVersion)) return 0;
+            return leftVersion.CompareTo(rightVersion);
+        }
+
+        private static bool IsUpdateCheckDue(string runtime)
+        {
+            var path = Path.Combine(runtime, "zapret2-update-check.txt");
+            DateTime last;
+            return !File.Exists(path) ||
+                   !DateTime.TryParse(File.ReadAllText(path, Encoding.UTF8), out last) ||
+                   DateTime.UtcNow - last.ToUniversalTime() >= CheckInterval;
+        }
+
+        private static void MarkUpdateCheck(string runtime)
+        {
+            Directory.CreateDirectory(runtime);
+            File.WriteAllText(
+                Path.Combine(runtime, "zapret2-update-check.txt"),
+                DateTime.UtcNow.ToString("o"),
+                new UTF8Encoding(false)
+            );
+        }
+
+        private static string TryInstallLatest(string versionsRoot, string active, string runtime)
+        {
+            var json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+            Dictionary<string, object> release;
+            using (var client = CreateClient())
+                release = json.Deserialize<Dictionary<string, object>>(client.DownloadString(LatestReleaseApi));
+
+            var tag = Convert.ToString(release["tag_name"]);
+            var version = tag.TrimStart('v');
+            if (CompareVersions(version, ReadVersion(active)) <= 0) return active;
+            var destination = Path.Combine(versionsRoot, version);
+            if (IsReady(destination)) return destination;
+
+            string archiveUrl = null;
+            string checksumUrl = null;
+            foreach (var value in (IEnumerable)release["assets"])
+            {
+                var asset = (Dictionary<string, object>)value;
+                var name = Convert.ToString(asset["name"]);
+                if (String.Equals(name, "zapret2-" + tag + ".zip", StringComparison.OrdinalIgnoreCase))
+                    archiveUrl = Convert.ToString(asset["browser_download_url"]);
+                else if (String.Equals(name, "sha256sum.txt", StringComparison.OrdinalIgnoreCase))
+                    checksumUrl = Convert.ToString(asset["browser_download_url"]);
+            }
+            if (String.IsNullOrWhiteSpace(archiveUrl) || String.IsNullOrWhiteSpace(checksumUrl))
+                throw new InvalidOperationException("Official Zapret 2 release assets are incomplete.");
+
+            var updateRoot = Path.Combine(runtime, "zapret2-update");
+            if (Directory.Exists(updateRoot)) Directory.Delete(updateRoot, true);
+            Directory.CreateDirectory(updateRoot);
+            var archive = Path.Combine(updateRoot, "zapret2.zip");
+            var checksums = Path.Combine(updateRoot, "sha256sum.txt");
+            using (var client = CreateClient())
+            {
+                client.DownloadFile(archiveUrl, archive);
+                client.DownloadFile(checksumUrl, checksums);
+            }
+
+            var extracted = Path.Combine(updateRoot, "extracted");
+            ZipFile.ExtractToDirectory(archive, extracted);
+            var source = Directory.GetDirectories(extracted)
+                .FirstOrDefault(path => Directory.Exists(Path.Combine(path, "binaries", "windows-x86_64")));
+            if (source == null) throw new InvalidOperationException("Zapret 2 archive layout is unsupported.");
+            ValidateBinaries(source, checksums, tag);
+
+            var staged = Path.Combine(updateRoot, "staged");
+            CreatePackage(source, staged, version);
+            ReplaceDirectory(staged, destination);
+            PrivateDiagnostics.Emit("subscription", "Zapret 2 components updated to " + version);
+            return destination;
+        }
+
+        private static void ValidateBinaries(string source, string checksumPath, string tag)
+        {
+            var lines = File.ReadAllLines(checksumPath, Encoding.UTF8);
+            foreach (var name in BinaryFiles)
+            {
+                var relative = "zapret2-" + tag + "/binaries/windows-x86_64/" + name;
+                var line = lines.FirstOrDefault(value => value.EndsWith("  " + relative, StringComparison.Ordinal));
+                if (line == null) throw new InvalidOperationException("Missing official checksum for " + name + ".");
+                var expected = line.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries)[0];
+                var actual = ComputeSha256(Path.Combine(source, "binaries", "windows-x86_64", name));
+                if (!String.Equals(expected, actual, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Zapret 2 checksum mismatch for " + name + ".");
+            }
+        }
+
+        private static void CreatePackage(string source, string destination, string version)
+        {
+            Directory.CreateDirectory(Path.Combine(destination, "bin"));
+            Directory.CreateDirectory(Path.Combine(destination, "lua"));
+            Directory.CreateDirectory(Path.Combine(destination, "files"));
+            Directory.CreateDirectory(Path.Combine(destination, "filters"));
+            foreach (var name in BinaryFiles)
+                File.Copy(Path.Combine(source, "binaries", "windows-x86_64", name), Path.Combine(destination, "bin", name), true);
+            File.Copy(Path.Combine(source, "lua", "zapret-lib.lua"), Path.Combine(destination, "lua", "zapret-lib.lua"), true);
+            File.Copy(Path.Combine(source, "lua", "zapret-antidpi.lua"), Path.Combine(destination, "lua", "zapret-antidpi.lua"), true);
+            File.Copy(Path.Combine(source, "files", "fake", "quic_initial_www_google_com.bin"), Path.Combine(destination, "files", "quic_initial_www_google_com.bin"), true);
+            File.Copy(Path.Combine(source, "files", "fake", "tls_clienthello_www_google_com.bin"), Path.Combine(destination, "files", "tls_clienthello_www_google_com.bin"), true);
+            foreach (var name in new[] {
+                "windivert_part.discord_media.txt", "windivert_part.quic_initial_ietf.txt"
+            })
+                File.Copy(Path.Combine(source, "init.d", "windivert.filter.examples", name), Path.Combine(destination, "filters", name), true);
+            File.WriteAllText(Path.Combine(destination, "version.txt"), version + Environment.NewLine, new UTF8Encoding(false));
+        }
+
+        private static void ReplaceDirectory(string source, string destination)
+        {
+            var parent = Path.GetDirectoryName(destination);
+            Directory.CreateDirectory(parent);
+            var staged = destination + ".new";
+            var backup = destination + ".previous";
+            if (Directory.Exists(staged)) Directory.Delete(staged, true);
+            CopyDirectory(source, staged);
+            if (!IsReady(staged)) throw new InvalidOperationException("Staged Zapret 2 package is incomplete.");
+            if (Directory.Exists(backup)) Directory.Delete(backup, true);
+            if (Directory.Exists(destination)) Directory.Move(destination, backup);
+            try
+            {
+                Directory.Move(staged, destination);
+                if (Directory.Exists(backup)) Directory.Delete(backup, true);
+            }
+            catch
+            {
+                if (!Directory.Exists(destination) && Directory.Exists(backup)) Directory.Move(backup, destination);
+                throw;
+            }
+        }
+
+        private static void CopyDirectory(string source, string destination)
+        {
+            Directory.CreateDirectory(destination);
+            foreach (var file in Directory.GetFiles(source))
+                File.Copy(file, Path.Combine(destination, Path.GetFileName(file)), true);
+            foreach (var directory in Directory.GetDirectories(source))
+                CopyDirectory(directory, Path.Combine(destination, Path.GetFileName(directory)));
+        }
+
+        private static string ComputeSha256(string path)
+        {
+            using (var stream = File.OpenRead(path))
+            using (var sha = SHA256.Create())
+                return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
+        }
+
+        private static WebClient CreateClient()
+        {
+            var client = new WebClient { Proxy = null };
+            client.Headers["User-Agent"] = "ProxyZapret/" + UpdateManager.Version;
+            return client;
+        }
+    }
+
+    internal static class ZapretRuleManager
+    {
+        private const string LatestReleaseApi = "https://api.github.com/repos/runetfreedom/russia-v2ray-rules-dat/releases/latest";
+        private static readonly TimeSpan CheckInterval = TimeSpan.FromDays(1);
+
+        public static string EnsureCurrent(string root, string writableRoot, string runtime, string singBox)
+        {
+            var bundledRules = Path.Combine(root, "config", "zapret2-ipset.txt");
+            var bundledVersion = ReadText(Path.Combine(root, "config", "zapret2-rules-version.txt"));
+            if (!File.Exists(bundledRules)) throw new FileNotFoundException("Bundled Zapret 2 IP rules are missing.", bundledRules);
+            var rulesRoot = Path.Combine(writableRoot, "zapret2", "rules");
+            Directory.CreateDirectory(rulesRoot);
+            var activeRules = Path.Combine(rulesRoot, "ipset-ru-blocked.txt");
+            var activeVersionPath = Path.Combine(rulesRoot, "version.txt");
+            var activeVersion = ReadText(activeVersionPath);
+            if (!File.Exists(activeRules) || String.CompareOrdinal(bundledVersion, activeVersion) > 0)
+            {
+                File.Copy(bundledRules, activeRules, true);
+                File.WriteAllText(activeVersionPath, bundledVersion, new UTF8Encoding(false));
+            }
+
+            try
+            {
+                var checkPath = Path.Combine(runtime, "zapret2-rules-check.txt");
+                DateTime lastCheck;
+                if (!File.Exists(checkPath) || !DateTime.TryParse(ReadText(checkPath), out lastCheck) ||
+                    DateTime.UtcNow - lastCheck.ToUniversalTime() >= CheckInterval)
+                {
+                    File.WriteAllText(checkPath, DateTime.UtcNow.ToString("o"), new UTF8Encoding(false));
+                    TryUpdate(activeRules, activeVersionPath, runtime, singBox);
+                }
+            }
+            catch (Exception exception)
+            {
+                PrivateDiagnostics.Emit("core-warning", "Zapret 2 rule update failed: " + exception.Message);
+            }
+            return activeRules;
+        }
+
+        private static void TryUpdate(string activeRules, string versionPath, string runtime, string singBox)
+        {
+            var json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+            Dictionary<string, object> release;
+            using (var client = CreateClient())
+                release = json.Deserialize<Dictionary<string, object>>(client.DownloadString(LatestReleaseApi));
+            var version = Convert.ToString(release["tag_name"]);
+            if (String.CompareOrdinal(version, ReadText(versionPath)) <= 0) return;
+            string archiveUrl = null;
+            foreach (var value in (IEnumerable)release["assets"])
+            {
+                var asset = (Dictionary<string, object>)value;
+                if (String.Equals(Convert.ToString(asset["name"]), "sing-box.zip", StringComparison.OrdinalIgnoreCase))
+                    archiveUrl = Convert.ToString(asset["browser_download_url"]);
+            }
+            if (String.IsNullOrWhiteSpace(archiveUrl)) throw new InvalidOperationException("RunetFreedom sing-box rules asset is missing.");
+
+            var updateRoot = Path.Combine(runtime, "zapret2-rules-update");
+            if (Directory.Exists(updateRoot)) Directory.Delete(updateRoot, true);
+            Directory.CreateDirectory(updateRoot);
+            var archive = Path.Combine(updateRoot, "sing-box.zip");
+            using (var client = CreateClient()) client.DownloadFile(archiveUrl, archive);
+            var extracted = Path.Combine(updateRoot, "extracted");
+            ZipFile.ExtractToDirectory(archive, extracted);
+            var source = Directory.GetFiles(extracted, "geoip-ru-blocked.srs", SearchOption.AllDirectories).FirstOrDefault();
+            if (source == null) throw new InvalidOperationException("RunetFreedom archive does not contain geoip-ru-blocked.srs.");
+            var decompiled = Path.Combine(updateRoot, "geoip-ru-blocked.json");
+            var info = new ProcessStartInfo
+            {
+                FileName = singBox,
+                Arguments = "rule-set decompile " + Quote(source) + " -o " + Quote(decompiled),
+                WorkingDirectory = rootDirectory(singBox),
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            using (var process = Process.Start(info))
+            {
+                process.WaitForExit(60000);
+                if (!process.HasExited || process.ExitCode != 0) throw new InvalidOperationException("Unable to decompile updated IP rules.");
+            }
+            var data = json.Deserialize<Dictionary<string, object>>(File.ReadAllText(decompiled, Encoding.UTF8));
+            var cidrs = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var ruleValue in (IEnumerable)data["rules"])
+            {
+                var rule = (Dictionary<string, object>)ruleValue;
+                object values;
+                if (!rule.TryGetValue("ip_cidr", out values)) continue;
+                foreach (var cidr in (IEnumerable)values) cidrs.Add(Convert.ToString(cidr));
+            }
+            if (cidrs.Count < 1000) throw new InvalidOperationException("Updated IP rule set is unexpectedly small.");
+            var staged = activeRules + ".new";
+            File.WriteAllLines(staged, cidrs, new UTF8Encoding(false));
+            File.Copy(staged, activeRules, true);
+            File.Delete(staged);
+            File.WriteAllText(versionPath, version, new UTF8Encoding(false));
+            PrivateDiagnostics.Emit("subscription", "Zapret 2 IP rules updated to " + version);
+        }
+
+        private static string rootDirectory(string path)
+        {
+            return Path.GetDirectoryName(path);
+        }
+
+        private static string ReadText(string path)
+        {
+            return File.Exists(path) ? File.ReadAllText(path, Encoding.UTF8).Trim() : "";
+        }
+
+        private static string Quote(string value)
+        {
+            return "\"" + value.Replace("\"", "\\\"") + "\"";
+        }
+
+        private static WebClient CreateClient()
+        {
+            var client = new WebClient { Proxy = null };
+            client.Headers["User-Agent"] = "ProxyZapret-Rules/" + UpdateManager.Version;
+            return client;
+        }
+    }
+
     internal sealed class ClientController
     {
         private readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
         private readonly string root;
+        private readonly string writableRoot;
         private readonly string runtime;
         private readonly string core;
         private readonly string settingsPath;
@@ -1308,11 +2108,16 @@ namespace ProxyZapret
         private List<Dictionary<string, object>> preferredUriNodes = new List<Dictionary<string, object>>();
         private readonly object logLock = new object();
         private Process coreProcess;
+        private ConnectionMode selectedMode = ConnectionMode.Proxy;
+        private ConnectionMode activeMode = ConnectionMode.Proxy;
+        private long trafficBaselineBytes;
+        private long lastTrafficBytes;
+        private DateTime lastTrafficSampleUtc = DateTime.MinValue;
 
         public ClientController()
         {
             root = AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar);
-            var writableRoot = GetWritableRoot(root);
+            writableRoot = GetWritableRoot(root);
             runtime = Path.Combine(writableRoot, "runtime");
             core = Path.Combine(root, "core", "sing-box.exe");
             settingsPath = Path.Combine(writableRoot, "config", "settings.local.json");
@@ -1325,6 +2130,7 @@ namespace ProxyZapret
             generatedConfigPath = Path.Combine(runtime, "sing-box.generated.json");
             rulesCachePath = Path.Combine(runtime, "rules-cache.db");
             Initialize();
+            selectedMode = LoadSelectedMode();
         }
 
         private static string GetWritableRoot(string root)
@@ -1348,23 +2154,53 @@ namespace ProxyZapret
             }
         }
 
+        public ConnectionMode SelectedMode
+        {
+            get { return selectedMode; }
+        }
+
+        public ConnectionMode ActiveMode
+        {
+            get { return IsRunning ? activeMode : selectedMode; }
+        }
+
+        public void SelectMode(ConnectionMode mode)
+        {
+            if (IsRunning) throw new InvalidOperationException("Disconnect before changing the mode.");
+            selectedMode = mode;
+            var state = LoadObject(statePath);
+            state["selectedMode"] = mode == ConnectionMode.Zapret2 ? "zapret2" : "proxy";
+            SaveJson(statePath, state);
+            PrivateDiagnostics.Emit("windows", "Connection mode selected: " + ModeName(mode));
+        }
+
         public void Start()
         {
             if (IsRunning) return;
-            PrivateDiagnostics.Emit("windows", "Starting ProxyZapret core");
+            DisposeExitedProcess();
+            if (selectedMode == ConnectionMode.Zapret2)
+            {
+                StartZapret2();
+                return;
+            }
+
+            activeMode = ConnectionMode.Proxy;
+            PrivateDiagnostics.Emit("windows", "Starting Proxy mode");
             var settings = LoadObject(settingsPath);
             var subscription = LoadSubscription(settings, true);
             var config = BuildConfig(settings, subscription);
             SaveJson(generatedConfigPath, config);
             CheckConfig(generatedConfigPath);
             StartCore(generatedConfigPath);
-            PrivateDiagnostics.Emit("windows", "ProxyZapret core is active");
+            ResetTrafficCounters();
+            PrivateDiagnostics.Emit("windows", "Proxy core is active");
+            EmitTrafficSnapshot();
         }
 
         public void Stop()
         {
             if (!IsRunning) return;
-            PrivateDiagnostics.Emit("windows", "Stopping ProxyZapret core");
+            PrivateDiagnostics.Emit("windows", "Stopping " + ModeName(activeMode));
             try
             {
                 coreProcess.Kill();
@@ -1374,13 +2210,16 @@ namespace ProxyZapret
             {
                 coreProcess.Dispose();
                 coreProcess = null;
-                PrivateDiagnostics.Emit("windows", "ProxyZapret core stopped");
+                EmitTrafficSnapshot();
+                PrivateDiagnostics.Emit("windows", ModeName(activeMode) + " stopped");
             }
         }
 
         public void RefreshIfDue()
         {
             if (!IsRunning) return;
+            EmitTrafficSnapshot();
+            if (activeMode == ConnectionMode.Zapret2) return;
             var settings = LoadObject(settingsPath);
             var state = LoadObject(statePath);
             var lastRefresh = DateTime.MinValue;
@@ -1410,6 +2249,436 @@ namespace ProxyZapret
             PrivateDiagnostics.Emit("subscription", "Managed subscription changed; restarting core");
             Stop();
             StartCore(generatedConfigPath);
+            ResetTrafficCounters();
+        }
+
+        private ConnectionMode LoadSelectedMode()
+        {
+            try
+            {
+                var state = LoadObject(statePath);
+                object value;
+                if (state.TryGetValue("selectedMode", out value) &&
+                    String.Equals(Convert.ToString(value), "zapret2", StringComparison.OrdinalIgnoreCase))
+                    return ConnectionMode.Zapret2;
+            }
+            catch { }
+            return ConnectionMode.Proxy;
+        }
+
+        private static string ModeName(ConnectionMode mode)
+        {
+            return mode == ConnectionMode.Zapret2 ? "Zapret 2" : "Proxy";
+        }
+
+        private void DisposeExitedProcess()
+        {
+            DisposeExitedProcess(ref coreProcess);
+        }
+
+        private static void DisposeExitedProcess(ref Process process)
+        {
+            if (process == null) return;
+            try
+            {
+                if (!process.HasExited) return;
+                process.Dispose();
+            }
+            catch { }
+            process = null;
+        }
+
+        private void StartZapret2()
+        {
+            PrivateDiagnostics.Emit("windows", "Starting Zapret 2 mode");
+            UpdateManager.EnsureDataPayload();
+            var installation = ZapretComponentManager.EnsureReady(root, writableRoot, runtime);
+            var hostlist = BuildZapretHostlist();
+            var telegramIpSet = GetBundledZapretIpSet("zapret2-telegram-ipset.txt");
+            var whatsappIpSet = GetBundledZapretIpSet("zapret2-whatsapp-ipset.txt");
+            var arguments = BuildZapretArguments(installation.Root, hostlist, telegramIpSet, whatsappIpSet);
+            ValidateZapretDnsIsolation(arguments);
+            PrivateDiagnostics.Emit(
+                "windows",
+                "Zapret 2 strategy prepared: " + File.ReadAllLines(hostlist).Length +
+                " domains, DNS bypassed"
+            );
+
+            var executable = Path.Combine(installation.Root, "bin", "winws2.exe");
+            var info = new ProcessStartInfo
+            {
+                FileName = executable,
+                Arguments = String.Join(" ", arguments),
+                WorkingDirectory = Path.GetDirectoryName(executable),
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WindowStyle = ProcessWindowStyle.Hidden,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            try
+            {
+                var readySignal = new System.Threading.ManualResetEvent(false);
+                DataReceivedEventHandler readyHandler = delegate(object sender, DataReceivedEventArgs args)
+                {
+                    if (args.Data != null &&
+                        args.Data.IndexOf("PROXYZAPRET_READY", StringComparison.Ordinal) >= 0)
+                        readySignal.Set();
+                };
+                coreProcess = Process.Start(info);
+                coreProcess.OutputDataReceived += delegate(object sender, DataReceivedEventArgs args) { AppendLog("zapret2.log", args.Data); };
+                coreProcess.OutputDataReceived += readyHandler;
+                coreProcess.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs args) { AppendLog("zapret2.error.log", args.Data); };
+                coreProcess.BeginOutputReadLine();
+                coreProcess.BeginErrorReadLine();
+                var ready = readySignal.WaitOne(30000);
+                coreProcess.OutputDataReceived -= readyHandler;
+                readySignal.Close();
+                if (coreProcess.HasExited)
+                    throw new InvalidOperationException("Zapret 2 failed to start (exit code " + coreProcess.ExitCode + ").");
+                if (!ready)
+                    throw new TimeoutException("Zapret 2 initialization timed out.");
+            }
+            catch
+            {
+                if (coreProcess != null)
+                {
+                    try { if (!coreProcess.HasExited) coreProcess.Kill(); }
+                    catch { }
+                    coreProcess.Dispose();
+                }
+                coreProcess = null;
+                throw;
+            }
+            activeMode = ConnectionMode.Zapret2;
+            ResetTrafficCounters();
+            PrivateDiagnostics.Emit("windows", "Zapret 2 core is active, component " + installation.Version);
+            EmitTrafficSnapshot();
+        }
+
+        private string BuildZapretHostlist()
+        {
+            var rules = LoadObject(rulesPath);
+            EnsureRuleDefaults(rules);
+            var domains = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var value in AsList(rules["domainSuffixes"]))
+            {
+                var domain = Convert.ToString(value).Trim().TrimStart('.');
+                if (!String.IsNullOrWhiteSpace(domain)) domains.Add(domain);
+            }
+            if (domains.Count == 0) throw new InvalidOperationException("Zapret 2 domain list is empty.");
+            var path = Path.Combine(runtime, "zapret2-hostlist.txt");
+            var managedHostlist = Path.Combine(root, "config", "zapret2-hostlist.txt");
+            if (!File.Exists(managedHostlist))
+                throw new FileNotFoundException("Bundled Zapret 2 domain rules are missing.", managedHostlist);
+            File.Copy(managedHostlist, path, true);
+            File.AppendAllLines(path, domains, new UTF8Encoding(false));
+            return path;
+        }
+
+        private string BuildZapretIpSet()
+        {
+            var rules = LoadObject(rulesPath);
+            EnsureRuleDefaults(rules);
+            var networks = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+            var managedIpSet = ZapretRuleManager.EnsureCurrent(root, writableRoot, runtime, core);
+            if (File.Exists(managedIpSet))
+            {
+                foreach (var line in File.ReadAllLines(managedIpSet, Encoding.UTF8))
+                {
+                    var network = line.Trim();
+                    if (!String.IsNullOrWhiteSpace(network) && !network.StartsWith("#")) networks.Add(network);
+                }
+            }
+            foreach (var value in AsList(rules["ipCidrs"]))
+            {
+                var network = Convert.ToString(value).Trim();
+                if (!String.IsNullOrWhiteSpace(network)) networks.Add(network);
+            }
+            var path = Path.Combine(runtime, "zapret2-ipset.txt");
+            File.WriteAllLines(path, networks, new UTF8Encoding(false));
+            return path;
+        }
+
+        private string GetBundledZapretIpSet(string fileName)
+        {
+            var path = Path.Combine(root, "config", fileName);
+            if (!File.Exists(path))
+                throw new FileNotFoundException("Bundled Zapret 2 service rules are missing.", path);
+            return path;
+        }
+
+        private static string[] BuildZapretArguments(
+            string installationRoot,
+            string hostlist,
+            string telegramIpSet,
+            string whatsappIpSet)
+        {
+            var lua = Path.Combine(installationRoot, "lua");
+            var files = Path.Combine(installationRoot, "files");
+            var filters = Path.Combine(installationRoot, "filters");
+            return new[] {
+                "--wf-tcp-out=80,443,1080,2053,2083,2087,2096,5222,5242,8443",
+                "--wf-udp-out=443",
+                "--wf-filter-lan=1",
+                AtFile("--lua-init", Path.Combine(lua, "zapret-lib.lua")),
+                AtFile("--lua-init", Path.Combine(lua, "zapret-antidpi.lua")),
+                "--lua-init=\"fake_default_tls = tls_mod(fake_default_tls,'rnd,rndsni')\"",
+                "--lua-init=\"DLOG_CONDUP('PROXYZAPRET_READY')\"",
+                "--blob=quic_google:@" + Quote(Path.Combine(files, "quic_initial_www_google_com.bin")),
+                "--blob=tls_google:@" + Quote(Path.Combine(files, "tls_clienthello_www_google_com.bin")),
+                AtFile("--wf-raw-part", Path.Combine(filters, "windivert_part.discord_media.txt")),
+                AtFile("--wf-raw-part", Path.Combine(filters, "windivert_part.quic_initial_ietf.txt")),
+                "--filter-tcp=80,443,5222", "--ipset=" + Quote(telegramIpSet),
+                "--out-range=-n8", "--payload=all",
+                "--lua-desync=send:repeats=2",
+                "--lua-desync=syndata:blob=tls_google",
+                "--lua-desync=multidisorder:pos=1,midsld",
+                "--new",
+                "--filter-tcp=80,443,5222,5242", "--ipset=" + Quote(whatsappIpSet),
+                "--out-range=-n8", "--payload=all",
+                "--lua-desync=send:repeats=2",
+                "--lua-desync=syndata:blob=tls_google",
+                "--lua-desync=multidisorder:pos=1,midsld",
+                "--new",
+                "--filter-tcp=80", "--filter-l7=http", "--hostlist=" + Quote(hostlist),
+                "--out-range=-d10", "--payload=http_req",
+                "--lua-desync=fake:blob=fake_default_http:ip_autottl=-2,3-20:ip6_autottl=-2,3-20:tcp_md5",
+                "--lua-desync=fakedsplit:ip_autottl=-2,3-20:ip6_autottl=-2,3-20:tcp_md5",
+                "--new",
+                "--filter-tcp=443,1080,2053,2083,2087,2096,5222,8443", "--filter-l7=tls", "--hostlist=" + Quote(hostlist),
+                "--out-range=-d10", "--payload=tls_client_hello",
+                "--lua-desync=multidisorder:pos=1,midsld",
+                "--new",
+                "--filter-udp=443", "--filter-l7=quic", "--hostlist=" + Quote(hostlist),
+                "--payload=quic_initial", "--lua-desync=fake:blob=quic_google:repeats=11",
+                "--new",
+                "--filter-l7=discord",
+                "--payload=discord_ip_discovery",
+                "--lua-desync=fake:blob=0x00000000000000000000000000000000:repeats=6"
+            };
+        }
+
+        private static string AtFile(string option, string path)
+        {
+            return option + "=@" + Quote(path);
+        }
+
+        private static void ValidateZapretDnsIsolation(IEnumerable<string> arguments)
+        {
+            foreach (var argument in arguments)
+            {
+                var value = argument.ToLowerInvariant();
+                if (value.StartsWith("--wf-udp-in=53") || value.StartsWith("--wf-udp-out=53") ||
+                    value.StartsWith("--filter-udp=53") || value.StartsWith("--wf-raw="))
+                    throw new InvalidOperationException("Zapret 2 configuration must not intercept DNS.");
+            }
+        }
+
+        public static void RunZapret2SelfTest()
+        {
+            var controller = new ClientController();
+            var installation = ZapretComponentManager.EnsureReady(controller.root, controller.writableRoot, controller.runtime);
+            var hostlist = controller.BuildZapretHostlist();
+            var telegramIpSet = controller.GetBundledZapretIpSet("zapret2-telegram-ipset.txt");
+            var whatsappIpSet = controller.GetBundledZapretIpSet("zapret2-whatsapp-ipset.txt");
+            var arguments = BuildZapretArguments(installation.Root, hostlist, telegramIpSet, whatsappIpSet);
+            ValidateZapretDnsIsolation(arguments);
+            if (!arguments.Contains("--wf-filter-lan=1"))
+                throw new InvalidOperationException("Zapret 2 must exclude LAN traffic.");
+            var dryRun = new ProcessStartInfo
+            {
+                FileName = Path.Combine(installation.Root, "bin", "winws2.exe"),
+                Arguments = String.Join(" ", arguments) + " --wf-save=" +
+                    Quote(Path.Combine(controller.runtime, "zapret2-windivert-filter.txt")) + " --dry-run",
+                WorkingDirectory = Path.Combine(installation.Root, "bin"),
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            using (var process = Process.Start(dryRun))
+            {
+                process.WaitForExit(15000);
+                if (!process.HasExited || process.ExitCode != 0)
+                    throw new InvalidOperationException("Zapret 2 rejected the generated strategy.");
+            }
+        }
+
+        public static void RunZapret2TunnelTest()
+        {
+            var controller = new ClientController();
+            var previous = controller.SelectedMode;
+            try
+            {
+                controller.SelectMode(ConnectionMode.Zapret2);
+                controller.Start();
+                if (!controller.IsRunning) throw new InvalidOperationException("Zapret 2 process is not running.");
+                var addresses = Dns.GetHostAddresses("example.com");
+                if (addresses.Length == 0) throw new InvalidOperationException("DNS resolution failed in Zapret 2 mode.");
+                EnsureFixedUrlReachable("https://example.com/");
+                EnsureFixedUrlReachable("https://www.microsoft.com/");
+                EnsureFixedUrlReachable("https://github.com/");
+            }
+            finally
+            {
+                controller.Stop();
+                controller.SelectMode(previous);
+            }
+        }
+
+        public static void RunZapret2CoverageTest()
+        {
+            var controller = new ClientController();
+            var installation = ZapretComponentManager.EnsureReady(controller.root, controller.writableRoot, controller.runtime);
+            var hostlist = controller.BuildZapretHostlist();
+            var telegramIpSet = controller.GetBundledZapretIpSet("zapret2-telegram-ipset.txt");
+            var whatsappIpSet = controller.GetBundledZapretIpSet("zapret2-whatsapp-ipset.txt");
+            var arguments = new List<string>(
+                BuildZapretArguments(installation.Root, hostlist, telegramIpSet, whatsappIpSet));
+            arguments.Add("--debug=1");
+            ValidateZapretDnsIsolation(arguments);
+
+            var output = new StringBuilder();
+            var executable = Path.Combine(installation.Root, "bin", "winws2.exe");
+            var info = new ProcessStartInfo
+            {
+                FileName = executable,
+                Arguments = String.Join(" ", arguments),
+                WorkingDirectory = Path.GetDirectoryName(executable),
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            var failures = new List<string>();
+            var readySignal = new System.Threading.ManualResetEvent(false);
+            using (var process = Process.Start(info))
+            {
+                DataReceivedEventHandler capture = delegate(object sender, DataReceivedEventArgs eventArgs)
+                {
+                    if (eventArgs.Data == null) return;
+                    lock (output) output.AppendLine(eventArgs.Data);
+                };
+                DataReceivedEventHandler readyHandler = delegate(object sender, DataReceivedEventArgs eventArgs)
+                {
+                    if (eventArgs.Data != null &&
+                        eventArgs.Data.IndexOf("PROXYZAPRET_READY", StringComparison.Ordinal) >= 0)
+                        readySignal.Set();
+                };
+                process.OutputDataReceived += capture;
+                process.OutputDataReceived += readyHandler;
+                process.ErrorDataReceived += capture;
+                process.BeginOutputReadLine();
+                process.BeginErrorReadLine();
+                try
+                {
+                    if (process.HasExited) throw new InvalidOperationException("Zapret 2 coverage process exited early.");
+                    if (!readySignal.WaitOne(30000))
+                        throw new TimeoutException("Zapret 2 coverage process initialization timed out.");
+                    process.OutputDataReceived -= readyHandler;
+                    foreach (var probe in new[] {
+                        new[] { "https://www.youtube.com/", "" },
+                        new[] { "https://redirector.googlevideo.com/", "" },
+                        new[] { "https://gateway.discord.gg/", "" },
+                        new[] { "https://www.instagram.com/", "www.instagram.com:443:157.240.205.174" },
+                        new[] { "https://www.roblox.com/", "" },
+                        new[] { "https://telegram.org/", "" },
+                        new[] { "https://web.whatsapp.com/", "web.whatsapp.com:443:157.240.205.60" }
+                    })
+                    {
+                        var url = probe[0];
+                        try
+                        {
+                            EnsureFixedUrlReachable(url, probe[1]);
+                            output.AppendLine("PROBE OK " + url);
+                        }
+                        catch (Exception exception)
+                        {
+                            failures.Add(url + ": " + exception.Message);
+                            output.AppendLine("PROBE FAILED " + url + ": " + exception.Message);
+                        }
+                    }
+                    System.Threading.Thread.Sleep(1500);
+                }
+                finally
+                {
+                    if (!process.HasExited) process.Kill();
+                    process.WaitForExit(5000);
+                }
+            }
+            readySignal.Close();
+            File.WriteAllText(Path.Combine(controller.runtime, "zapret2-coverage.log"), output.ToString(), new UTF8Encoding(false));
+            if (failures.Count > 0)
+                throw new InvalidOperationException("Zapret 2 coverage failed: " + String.Join("; ", failures));
+        }
+
+        private static void EnsureFixedUrlReachable(string url, string resolvedEndpoint = null)
+        {
+            var resolveArgument = String.IsNullOrWhiteSpace(resolvedEndpoint)
+                ? ""
+                : "--resolve " + Quote(resolvedEndpoint) + " ";
+            var info = new ProcessStartInfo
+            {
+                FileName = "curl.exe",
+                Arguments = "-4 --noproxy \"*\" --connect-timeout 7 --max-time 12 " +
+                    resolveArgument + "--silent --show-error --output NUL " + Quote(url),
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardError = true
+            };
+            using (var process = Process.Start(info))
+            {
+                if (!process.WaitForExit(15000))
+                {
+                    process.Kill();
+                    process.WaitForExit(3000);
+                    throw new TimeoutException("direct IPv4 probe timed out");
+                }
+                var error = process.StandardError.ReadToEnd().Trim();
+                if (process.ExitCode != 0)
+                    throw new InvalidOperationException(
+                        "direct IPv4 probe exited " + process.ExitCode +
+                        (String.IsNullOrWhiteSpace(error) ? "" : " (" + error + ")"));
+            }
+        }
+
+        private void ResetTrafficCounters()
+        {
+            trafficBaselineBytes = ReadNetworkBytes();
+            lastTrafficBytes = trafficBaselineBytes;
+            lastTrafficSampleUtc = DateTime.UtcNow;
+        }
+
+        private void EmitTrafficSnapshot()
+        {
+            var now = DateTime.UtcNow;
+            var current = ReadNetworkBytes();
+            if (trafficBaselineBytes <= 0) ResetTrafficCounters();
+            var elapsed = Math.Max(1.0, (now - lastTrafficSampleUtc).TotalSeconds);
+            var speed = Math.Max(0, (long)((current - lastTrafficBytes) / elapsed));
+            var sessionTraffic = Math.Max(0, current - trafficBaselineBytes);
+            lastTrafficBytes = current;
+            lastTrafficSampleUtc = now;
+            PrivateDiagnostics.EmitTraffic(sessionTraffic, speed);
+        }
+
+        private static long ReadNetworkBytes()
+        {
+            long total = 0;
+            try
+            {
+                foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                        nic.OperationalStatus != OperationalStatus.Up)
+                        continue;
+                    var stats = nic.GetIPv4Statistics();
+                    total += Math.Max(0, stats.BytesReceived) + Math.Max(0, stats.BytesSent);
+                }
+            }
+            catch { }
+            return total;
         }
 
         public static void RunSelfTest()
@@ -1598,10 +2867,17 @@ namespace ProxyZapret
             if (String.IsNullOrWhiteSpace(url))
                 throw new InvalidOperationException("Remnawave subscription URL is not configured.");
 
+            if (allowCached && File.Exists(cachePath))
+            {
+                if (File.Exists(base64CachePath))
+                    preferredUriNodes = ParseStandardNodes(File.ReadAllText(base64CachePath, Encoding.UTF8));
+                return LoadObject(cachePath);
+            }
+
             try
             {
                 var state = LoadObject(statePath);
-                using (var client = new WebClient())
+                using (var client = new TimedWebClient(8000))
                 {
                     client.Headers["User-Agent"] = "ProxyZapret/0.2 Windows";
                     client.Headers["x-hwid"] = Convert.ToString(state["hwid"]);
@@ -1630,7 +2906,7 @@ namespace ProxyZapret
         {
             try
             {
-                using (var client = new WebClient())
+                using (var client = new TimedWebClient(8000))
                 {
                     client.Headers["User-Agent"] = "ProxyZapretBase64/0.4 Windows";
                     client.Headers["x-hwid"] = hwid;
@@ -2048,14 +3324,20 @@ namespace ProxyZapret
 
         private void StartCore(string path)
         {
+            coreProcess = StartManagedCore(path, "sing-box.log", "sing-box.error.log");
+        }
+
+        private Process StartManagedCore(string path, string outputLog, string errorLog)
+        {
             var info = CreateCoreStartInfo(new[] { "run", "-c", Quote(path) });
             info.RedirectStandardOutput = true;
             info.RedirectStandardError = true;
-            coreProcess = Process.Start(info);
-            coreProcess.OutputDataReceived += delegate(object sender, DataReceivedEventArgs args) { AppendLog("sing-box.log", args.Data); };
-            coreProcess.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs args) { AppendLog("sing-box.error.log", args.Data); };
-            coreProcess.BeginOutputReadLine();
-            coreProcess.BeginErrorReadLine();
+            var process = Process.Start(info);
+            process.OutputDataReceived += delegate(object sender, DataReceivedEventArgs args) { AppendLog(outputLog, args.Data); };
+            process.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs args) { AppendLog(errorLog, args.Data); };
+            process.BeginOutputReadLine();
+            process.BeginErrorReadLine();
+            return process;
         }
 
         private int RunCore(string[] arguments, bool hidden)
@@ -2107,7 +3389,7 @@ namespace ProxyZapret
                     PrivateDiagnostics.Emit("core-warning", line);
                     return;
                 }
-                if (upper.Contains("URLTEST") || upper.Contains("MANAGED-PRIMARY") || upper.Contains("MANAGED-BACKUP"))
+                if (upper.Contains("URLTEST"))
                     PrivateDiagnostics.Emit("route-status", line);
             }
         }
@@ -2153,7 +3435,11 @@ namespace ProxyZapret
 
         private static ArrayList AsList(object value)
         {
-            return (ArrayList)value;
+            var list = value as ArrayList;
+            if (list != null) return list;
+            var collection = value as ICollection;
+            if (collection != null) return new ArrayList(collection);
+            throw new InvalidCastException("Expected a JSON array.");
         }
 
         private static string Quote(string value)
