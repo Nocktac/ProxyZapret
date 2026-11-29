@@ -1,5 +1,5 @@
 param(
-    [string] $Version = '0.6.0'
+    [string] $Version = '0.5.6'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -28,12 +28,14 @@ if (Test-Path $buildSecretsPath) {
     $telemetryApiKey = [string] $buildSecrets.telemetryApiKey
 }
 $escapedTelemetryApiKey = $telemetryApiKey.Replace('\', '\\').Replace('"', '\"')
+$routingRulesSha256 = (Get-FileHash -LiteralPath (Join-Path $root 'config\routing-rules.json') -Algorithm SHA256).Hash.ToLowerInvariant()
 @"
 namespace ProxyZapret
 {
     internal static class BuildSecrets
     {
         public const string TelemetryApiKey = "$escapedTelemetryApiKey";
+        public const string RoutingRulesSha256 = "$routingRulesSha256";
     }
 }
 "@ | Set-Content -LiteralPath $buildSecretsSource -Encoding UTF8
@@ -62,6 +64,7 @@ using System.Reflection;
 & $compiler `
     /nologo `
     /target:winexe `
+    /define:PROXY_ONLY `
     /optimize+ `
     /platform:x64 `
     "/win32icon:$icon" `
@@ -75,6 +78,9 @@ using System.Reflection;
     "/reference:System.Windows.Forms.dll" `
     "/out:$output" `
     "$root\app\Program.cs" `
+    "$root\app\CoreUpdates.cs" `
+    "$root\app\SubscriptionTransport.cs" `
+    "$root\app\SelectiveRoutePlan.cs" `
     "$appAssemblyInfo" `
     "$buildSecretsSource"
 

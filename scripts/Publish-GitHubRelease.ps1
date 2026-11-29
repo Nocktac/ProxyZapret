@@ -1,19 +1,24 @@
 param(
-    [Parameter(Mandatory)][string] $Version
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string] $Version = '0.5.6'
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $release = Join-Path $root 'release'
 $repo = 'Nocktac/ProxyZapret'
-$baseUrl = "https://github.com/$repo/releases/latest/download"
+$baseUrl = "https://github.com/$repo/releases/download/v$Version"
 
-& (Join-Path $PSScriptRoot 'Build-Installer.ps1') -Version $Version
+& (Join-Path $PSScriptRoot 'Build-ProxyZapret.ps1') -Version $Version
+if ($LASTEXITCODE -ne 0) {
+    throw 'Application build failed.'
+}
+
+& (Join-Path $PSScriptRoot 'Build-Installer.ps1') -Version $Version -SkipBuild
 if ($LASTEXITCODE -ne 0) {
     throw 'Installer build failed.'
 }
 
-& (Join-Path $PSScriptRoot 'Build-Portable.ps1') -Version $Version
+& (Join-Path $PSScriptRoot 'Build-Portable.ps1') -Version $Version -SkipBuild
 if ($LASTEXITCODE -ne 0) {
     throw 'Portable package build failed.'
 }
@@ -41,10 +46,17 @@ $assets = @(
     (Join-Path $release 'update.json')
 )
 
+$notesFile = Join-Path $root "docs/releases/$Version.md"
+$notesArguments = @('--generate-notes')
+if (Test-Path -LiteralPath $notesFile -PathType Leaf) {
+    $notesArguments = @('--notes-file', $notesFile)
+}
+
 & gh release create "v$Version" $assets `
     --repo $repo `
     --title "ProxyZapret $Version" `
-    --generate-notes
+    --latest `
+    @notesArguments
 if ($LASTEXITCODE -ne 0) {
     throw 'GitHub release publication failed.'
 }

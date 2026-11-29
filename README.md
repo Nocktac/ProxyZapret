@@ -1,9 +1,9 @@
 # ProxyZapret
 
-Windows `.exe` client with two independent connection modes:
-
-- `Proxy` uses the managed Remnawave subscription and Sing-box split routing.
-- `Zapret 2` uses the local WinDivert-based anti-DPI engine without a proxy.
+Windows `.exe` client. Release **0.5.6** includes only Proxy mode, using the
+managed Remnawave subscription and Sing-box routing. Experimental Zapret 2
+code remains available for development but is excluded from release binaries,
+the interface, installer, portable archive and update data package.
 
 An Android foundation is also available under `android/`.
 
@@ -14,12 +14,9 @@ the application and cannot be edited from the UI.
 ## Current foundation
 
 - Windows tray application compiled as `ProxyZapret.exe`.
-- Separate Proxy and Zapret 2 modes in the same interface.
-- Zapret 2 hostlist routing with LAN and system DNS excluded from interception.
-- Narrow WinDivert capture: selected TCP service ports, QUIC on UDP/443, and
-  Discord's specific UDP discovery signature.
-- Automatic verified Zapret 2 component and data package recovery.
 - Remnawave subscription fetch with a stable random `x-hwid` header.
+- HTTPS subscription port 443 is primary; network failure retries the same host,
+  path and query on port 7443. Explicit alternative ports are left unchanged.
 - Extensible standard Base64 URI import for Hysteria2, VLESS with Reality or
   TLS, Trojan, and Shadowsocks. Supported URI nodes are preferred in that order,
   with automatic fallback to Sing-box JSON outbounds.
@@ -33,6 +30,12 @@ the application and cannot be edited from the UI.
 - Background subscription refresh while the tunnel is running.
 - Core configuration validation before startup.
 - Startup application update check with SHA-256 validation and automatic restart.
+- Compatible core updates are checked and staged separately, with validation,
+  quarantine and rollback before activation on a subsequent connection.
+
+The current TUN still handles ordinary traffic through its direct outbound.
+This is not yet strict exclusion of ordinary traffic from capture; the separate
+99.9% traffic-isolation acceptance goal has not been achieved.
 
 ## Run locally
 
@@ -85,12 +88,12 @@ The public update endpoint should serve JSON such as:
 
 ```json
 {
-  "version": "0.4.1",
+  "version": "0.5.6",
   "url": "https://downloads.example.com/ProxyZapret.exe",
   "sha256": "...",
   "updaterUrl": "https://downloads.example.com/ProxyZapret.Updater.exe",
   "updaterSha256": "...",
-  "dataUrl": "https://downloads.example.com/ProxyZapret-Data-0.6.0.zip",
+  "dataUrl": "https://downloads.example.com/ProxyZapret-Data-0.5.6.zip",
   "dataSha256": "..."
 }
 ```
@@ -99,26 +102,25 @@ Generate it after building a release:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\New-UpdateManifest.ps1 `
-  -Version 0.6.0 `
-  -DownloadUrl https://downloads.example.com/ProxyZapret.exe `
-  -UpdaterDownloadUrl https://downloads.example.com/ProxyZapret.Updater.exe `
-  -DataDownloadUrl https://downloads.example.com/ProxyZapret-Data-0.6.0.zip
+  -Version 0.5.6
 ```
 
 Publish `ProxyZapret.exe`, `ProxyZapret.Updater.exe`,
-`release\ProxyZapret-Data-0.6.0.zip`, and `release\update.json`.
+`release\ProxyZapret-Data-0.5.6.zip`, and `release\update.json`.
 If the update server is unavailable or the hash does not match, the installed
 application continues to open normally.
 
-The in-app updater replaces `ProxyZapret.exe`. When Zapret 2 files are absent,
-the new executable downloads the versioned data package, validates its SHA-256
-hash, and installs the files before starting Zapret 2.
+The in-app updater replaces `ProxyZapret.exe`. The versioned data package
+contains only proxy routing rules, never experimental engine components.
+Release asset URLs are pinned to the corresponding version rather than a
+moving latest-download URL. Versions 0.6.x will not automatically downgrade
+to 0.5.6; use the installer or portable package for that transition.
 
 For the configured GitHub repository, publish a release with:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Publish-GitHubRelease.ps1 `
-  -Version 0.6.0
+  -Version 0.5.6
 ```
 
 ## Development checks
@@ -131,9 +133,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-ProxyZapret.
 .\ProxyZapret.exe --subscription-test
 .\ProxyZapret.exe --tunnel-test
 .\ProxyZapret.exe --udp-proxy-test
-.\ProxyZapret.exe --zapret2-test
-.\ProxyZapret.exe --zapret2-tunnel-test
-.\ProxyZapret.exe --zapret2-coverage-test
 .\ProxyZapret.exe --smoke-test
 ```
 
@@ -144,13 +143,6 @@ locally configured Remnawave subscription and validates its two managed nodes
 without starting the tunnel. The tunnel test briefly starts and automatically
 stops the full TUN stack.
 The UDP proxy test sends a DNS probe through each selected managed node.
-The Zapret 2 self-test validates its generated WinDivert strategy. The tunnel
-test confirms that DNS and ordinary direct traffic remain available. The
-coverage test probes representative restricted services and writes detailed
-technical output to `runtime\zapret2-coverage.log`.
-
-Zapret 2 can handle DPI filtering and throttling only. A complete IP or TCP
-port block where the three-way handshake never finishes requires Proxy mode.
 
 ## Windows installer
 
@@ -167,7 +159,7 @@ Menu shortcuts.
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Installer.ps1
 ```
 
-The result is written to `release\ProxyZapret-Setup-0.6.0.exe`.
+The result is written to `release\ProxyZapret-Setup-0.5.6.exe`.
 
 ## Android client
 
