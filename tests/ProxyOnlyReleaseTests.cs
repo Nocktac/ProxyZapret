@@ -15,7 +15,8 @@ class ProxyOnlyReleaseTests
             var controller=assembly.GetType("ProxyZapret.ClientController");
             if(controller.GetMethods(BindingFlags.Public|BindingFlags.NonPublic|BindingFlags.Static|BindingFlags.Instance).Any(method=>method.Name.IndexOf("Zapret",StringComparison.OrdinalIgnoreCase)>=0))throw new Exception("Release retains experimental entry points");
             var update=assembly.GetType("ProxyZapret.UpdateManager");
-            if((string)update.GetProperty("Version",BindingFlags.Public|BindingFlags.Static).GetValue(null,null)!="0.5.6")throw new Exception("Wrong application version");
+            string expected=args.Length>1 ? args[1] : "0.5.6";
+            if((string)update.GetProperty("Version",BindingFlags.Public|BindingFlags.Static).GetValue(null,null)!=expected)throw new Exception("Wrong application version");
             var temporary=Path.Combine(Path.GetTempPath(),"proxy-data-"+Guid.NewGuid().ToString("N"));
             try {
                 Directory.CreateDirectory(Path.Combine(temporary,"config"));
@@ -27,7 +28,7 @@ class ProxyOnlyReleaseTests
                 if(!(bool)ready.Invoke(null,new object[]{temporary}))throw new Exception("Matching release routing data must be accepted");
                 Console.WriteLine("PASS: stale routing data rejected and exact release data accepted");
             }finally{if(Directory.Exists(temporary))Directory.Delete(temporary,true);}
-            Console.WriteLine("PASS: 0.5.6 contains only Proxy mode and no experimental engine, selector or entry points");return 0;
+            Console.WriteLine("PASS: "+expected+" contains only Proxy mode and no experimental engine, selector or entry points");return 0;
         }catch(Exception error){Console.Error.WriteLine(error);return 1;}
     }
 }

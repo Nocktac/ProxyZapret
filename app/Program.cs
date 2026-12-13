@@ -586,7 +586,14 @@ namespace ProxyZapret
 
     internal static class UpdateManager
     {
-        private const string CurrentVersion = "0.5.6";
+        private static readonly string CurrentVersion = ReadBuildVersion();
+
+        private static string ReadBuildVersion()
+        {
+            var version = (System.Reflection.AssemblyInformationalVersionAttribute)Attribute.GetCustomAttribute(
+                typeof(UpdateManager).Assembly, typeof(System.Reflection.AssemblyInformationalVersionAttribute));
+            return version == null ? "0.5.6" : version.InformationalVersion;
+        }
 #if !PROXY_ONLY
         private const string DataPayloadRevision = "0.6.1.3";
 #endif
@@ -1338,12 +1345,20 @@ namespace ProxyZapret
             };
 
             refreshTimer = new Timer { Interval = 60000 };
-            refreshTimer.Tick += delegate
+            refreshTimer.Tick += async delegate
             {
-                if (connectionBusy) return;
-                try { controller.RefreshIfDue(); }
-                catch { /* Keep the last-known-good config active. */ }
-                UpdateUi();
+                if (connectionBusy || !controller.IsRunning) return;
+                connectionBusy = true;
+                toggle.Enabled = false;
+                try { await System.Threading.Tasks.Task.Run(() => controller.RefreshIfDue()); }
+                catch { PrivateDiagnostics.Emit("core-warning", "Subscription refresh or proxy verification failed."); }
+                finally
+                {
+                    connectionBusy = false;
+                    toggle.Enabled = true;
+                    UpdateUi();
+                    if (exitRequested) ExitApplication();
+                }
             };
             refreshTimer.Start();
 
@@ -2362,6 +2377,7 @@ namespace ProxyZapret
         private List<Dictionary<string, object>> preferredUriNodes = new List<Dictionary<string, object>>();
         private readonly object logLock = new object();
         private Process coreProcess;
+        private WebProxy readinessProxy;
 #if !PROXY_ONLY
         private volatile Process expectedZapretExit;
 #endif
@@ -2370,6 +2386,7 @@ namespace ProxyZapret
         private long trafficBaselineBytes;
         private long lastTrafficBytes;
         private DateTime lastTrafficSampleUtc = DateTime.MinValue;
+        private DateTime nextRefreshAttemptUtc = DateTime.MinValue;
 
         public event EventHandler RunningStateChanged;
 
@@ -2454,11 +2471,14 @@ namespace ProxyZapret
             activeMode = ConnectionMode.Proxy;
             PrivateDiagnostics.Emit("windows", "Starting Proxy mode");
             var settings = LoadObject(settingsPath);
-            var subscription = LoadSubscription(settings, true);
+            Action commit;
+            var subscription = FetchSubscription(settings, true, out commit);
             var config = BuildConfig(settings, subscription);
+            readinessProxy = CreateReadinessProxy(config);
             SaveJson(generatedConfigPath, config);
             CheckConfig(generatedConfigPath);
-            StartCore(generatedConfigPath);
+            StartVerifiedCore(generatedConfigPath, settings);
+            CommitVerifiedSubscription(commit);
             ResetTrafficCounters();
             PrivateDiagnostics.Emit("windows", "Proxy core is active");
             EmitTrafficSnapshot();
@@ -2532,28 +2552,42 @@ namespace ProxyZapret
             if (state.TryGetValue("lastSubscriptionRefreshUtc", out rawRefresh) && rawRefresh != null)
                 DateTime.TryParse(Convert.ToString(rawRefresh), out lastRefresh);
             var minutes = Convert.ToInt32(settings["subscriptionRefreshMinutes"]);
-            var cacheIsNewerThanConfig =
-                File.Exists(generatedConfigPath) &&
-                ((File.Exists(cachePath) && File.GetLastWriteTimeUtc(cachePath) > File.GetLastWriteTimeUtc(generatedConfigPath)) ||
-                 (File.Exists(base64CachePath) && File.GetLastWriteTimeUtc(base64CachePath) > File.GetLastWriteTimeUtc(generatedConfigPath)));
-            if (!cacheIsNewerThanConfig && DateTime.UtcNow < lastRefresh.ToUniversalTime().AddMinutes(minutes)) return;
+            if (DateTime.UtcNow < nextRefreshAttemptUtc ||
+                DateTime.UtcNow < lastRefresh.ToUniversalTime().AddMinutes(minutes)) return;
+            nextRefreshAttemptUtc = DateTime.UtcNow.AddMinutes(5);
 
-            var subscription = LoadSubscription(settings, false);
+            Action commit;
+            var subscription = FetchSubscription(settings, false, out commit);
             var config = BuildConfig(settings, subscription);
+            if (readinessProxy == null) readinessProxy = CreateReadinessProxy(config);
+            else AddReadinessInbound(config, readinessProxy);
             var candidate = Path.Combine(runtime, "sing-box.candidate.json");
             SaveJson(candidate, config);
             CheckConfig(candidate);
             if (File.ReadAllText(candidate) == File.ReadAllText(generatedConfigPath))
             {
                 File.Delete(candidate);
+                CommitVerifiedSubscription(commit);
                 return;
             }
 
-            File.Copy(candidate, generatedConfigPath, true);
+            var previous = File.ReadAllText(generatedConfigPath);
+            var replacement = File.ReadAllText(candidate);
             File.Delete(candidate);
             PrivateDiagnostics.Emit("subscription", "Managed subscription changed; restarting core");
             Stop();
-            StartCore(generatedConfigPath);
+            try
+            {
+                SaveSubscriptionCache(generatedConfigPath, replacement);
+                StartVerifiedCore(generatedConfigPath, settings);
+            }
+            catch
+            {
+                SaveSubscriptionCache(generatedConfigPath, previous);
+                StartVerifiedCore(generatedConfigPath, settings);
+                throw;
+            }
+            CommitVerifiedSubscription(commit);
             ResetTrafficCounters();
         }
 
@@ -3507,13 +3541,28 @@ namespace ProxyZapret
 
         private Dictionary<string, object> LoadSubscription(Dictionary<string, object> settings, bool allowCached)
         {
+            Action commit;
+            var subscription = FetchSubscription(settings, allowCached, out commit);
+            CommitVerifiedSubscription(commit);
+            return subscription;
+        }
+
+        private static void CommitVerifiedSubscription(Action commit)
+        {
+            if (commit == null) return;
+            try { commit(); }
+            catch (IOException) { PrivateDiagnostics.Emit("core-warning", "Verified subscription could not be cached."); }
+            catch (UnauthorizedAccessException) { PrivateDiagnostics.Emit("core-warning", "Verified subscription could not be cached."); }
+        }
+
+        private Dictionary<string, object> FetchSubscription(Dictionary<string, object> settings, bool allowCached, out Action commit)
+        {
+            commit = null;
             var url = Convert.ToString(settings["subscriptionUrl"]);
             if (String.IsNullOrWhiteSpace(url))
                 throw new InvalidOperationException("Remnawave subscription URL is not configured.");
 
             Dictionary<string, object> cached;
-            if (allowCached && TryLoadSubscriptionCache(out cached)) return cached;
-
             try
             {
                 var state = LoadState();
@@ -3522,16 +3571,25 @@ namespace ProxyZapret
                     client.Headers["User-Agent"] = "ProxyZapret/0.2 Windows";
                     client.Headers["x-hwid"] = Convert.ToString(state["hwid"]);
                     client.Headers["x-device-os"] = "Windows";
-                    var subscription = ParseSubscriptionPayload(SubscriptionTransport.DownloadString(url, client.DownloadString));
-                    RefreshPreferredHysteriaNodes(url, Convert.ToString(state["hwid"]));
-                    GetManagedNodes(subscription);
-                    SaveSubscriptionCache(cachePath, json.Serialize(subscription));
-                    state["lastSubscriptionRefreshUtc"] = DateTime.UtcNow.ToString("o");
-                    SaveJson(statePath, state);
+                    var payload = SubscriptionTransport.DownloadString(url, client.DownloadString);
+                    var subscription = ParseSubscriptionPayload(payload);
+                    preferredUriNodes = new List<Dictionary<string, object>>();
+                    var standardPayload = IsJsonSubscription(payload)
+                        ? FetchPreferredHysteriaNodes(url, Convert.ToString(state["hwid"]))
+                        : payload.Trim();
+                    var managed = GetManagedNodes(subscription);
+                    commit = delegate
+                    {
+                        SaveSubscriptionCache(cachePath, json.Serialize(Object("outbounds", managed)));
+                        if (standardPayload != null) SaveSubscriptionCache(base64CachePath, standardPayload);
+                        else if (File.Exists(base64CachePath)) File.Delete(base64CachePath);
+                        state["lastSubscriptionRefreshUtc"] = DateTime.UtcNow.ToString("o");
+                        SaveJson(statePath, state);
+                    };
                     return subscription;
                 }
             }
-            catch
+            catch (WebException)
             {
                 if (allowCached && TryLoadSubscriptionCache(out cached)) return cached;
                 throw;
@@ -3550,6 +3608,11 @@ namespace ProxyZapret
             if (nodes.Count == 0)
                 throw new InvalidOperationException("The subscription response contains no supported proxy profiles.");
             return Object("outbounds", nodes);
+        }
+
+        private static bool IsJsonSubscription(string payload)
+        {
+            return (payload ?? "").TrimStart('\uFEFF', ' ', '\r', '\n', '\t').StartsWith("{", StringComparison.Ordinal);
         }
 
         private bool TryLoadSubscriptionCache(out Dictionary<string, object> subscription)
@@ -3606,7 +3669,7 @@ namespace ProxyZapret
             }
         }
 
-        private void RefreshPreferredHysteriaNodes(string url, string hwid)
+        private string FetchPreferredHysteriaNodes(string url, string hwid)
         {
             try
             {
@@ -3619,13 +3682,14 @@ namespace ProxyZapret
                     var nodes = ParseStandardNodes(encoded);
                     if (nodes.Count == 0)
                         throw new InvalidOperationException("The standard subscription contains no supported proxy nodes.");
-                    SaveSubscriptionCache(base64CachePath, encoded);
                     preferredUriNodes = nodes;
+                    return encoded;
                 }
             }
             catch
             {
-                preferredUriNodes = ReadStandardNodeCache();
+                // A failed optional URI request must not override fresh JSON with stale profiles.
+                return null;
             }
         }
 
@@ -4037,6 +4101,90 @@ namespace ProxyZapret
             if (result != 0) throw new InvalidOperationException("Sing-box rejected the generated configuration.");
         }
 
+        private static WebProxy CreateReadinessProxy(Dictionary<string, object> config)
+        {
+            int port;
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            try { port = ((IPEndPoint)listener.LocalEndpoint).Port; }
+            finally { listener.Stop(); }
+            var proxy = new WebProxy("http://127.0.0.1:" + port, false)
+            {
+                Credentials = new NetworkCredential("proxyzapret-check", Guid.NewGuid().ToString("N"))
+            };
+            AddReadinessInbound(config, proxy);
+            return proxy;
+        }
+
+        private static void AddReadinessInbound(Dictionary<string, object> config, WebProxy proxy)
+        {
+            const string tag = "connection-check";
+            var credentials = (NetworkCredential)proxy.Credentials;
+            var inbounds = new ArrayList(AsList(config["inbounds"]));
+            inbounds.Add(Object("type", "http", "tag", tag, "listen", "127.0.0.1",
+                "listen_port", proxy.Address.Port, "users", new[] {
+                    Object("username", credentials.UserName, "password", credentials.Password)
+                }));
+            config["inbounds"] = inbounds;
+            var route = AsObject(config["route"]);
+            var rules = new ArrayList(AsList(route["rules"]));
+            rules.Insert(0, Object("inbound", new[] { tag }, "action", "route", "outbound", "managed-auto"));
+            route["rules"] = rules;
+        }
+
+        private static bool WaitForProxy(Func<bool> running, Func<bool> probe, int timeoutMilliseconds)
+        {
+            var elapsed = Stopwatch.StartNew();
+            do
+            {
+                if (!running()) return false;
+                if (probe()) return running();
+                if (elapsed.ElapsedMilliseconds < timeoutMilliseconds)
+                    System.Threading.Thread.Sleep(500);
+            } while (elapsed.ElapsedMilliseconds < timeoutMilliseconds);
+            return false;
+        }
+
+        private void StartVerifiedCore(string path, Dictionary<string, object> settings)
+        {
+            var url = new Uri(Convert.ToString(settings["healthCheckUrl"]));
+            if (url.Scheme != Uri.UriSchemeHttps)
+                throw new InvalidOperationException("The proxy connection check requires HTTPS.");
+            StartCore(path);
+            try
+            {
+                if (!WaitForProxy(() => IsRunning, () => CheckProxyResponse(url, readinessProxy), 25000))
+                    throw new InvalidOperationException("No proxy node passed the connection check. Check your network and try again.");
+                try { coreUpdates.Confirm(core); }
+                catch { PrivateDiagnostics.Emit("core-update", "Verified core update confirmation could not be saved."); }
+            }
+            catch
+            {
+                Stop();
+                throw;
+            }
+        }
+
+        private static bool CheckProxyResponse(Uri url, WebProxy proxy)
+        {
+            var request = (HttpWebRequest)WebRequest.Create(url);
+            request.Proxy = proxy;
+            request.AllowAutoRedirect = false;
+            request.KeepAlive = false;
+            request.Timeout = 5000;
+            request.ReadWriteTimeout = 5000;
+            try
+            {
+                using (var response = (HttpWebResponse)request.GetResponse())
+                    return response.StatusCode == HttpStatusCode.OK || response.StatusCode == HttpStatusCode.NoContent;
+            }
+            catch (WebException exception)
+            {
+                if (exception.Response != null) exception.Response.Dispose();
+                return false;
+            }
+        }
+
         private void StartCore(string path)
         {
             for (var attempt = 0; attempt < 4; attempt++)
@@ -4047,8 +4195,6 @@ namespace ProxyZapret
                     coreProcess = StartManagedCore(path, "sing-box.log", "sing-box.error.log");
                     if (coreProcess.WaitForExit(2000))
                         throw new InvalidOperationException("Sing-box exited during startup.");
-                    try { coreUpdates.Confirm(core); }
-                    catch { PrivateDiagnostics.Emit("core-update", "Core is running; update confirmation could not be saved."); }
                     return;
                 }
                 catch

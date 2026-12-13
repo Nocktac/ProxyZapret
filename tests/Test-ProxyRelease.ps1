@@ -1,3 +1,4 @@
+param([string] $Version = '0.5.6')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $compiler = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
@@ -7,7 +8,8 @@ foreach ($name in @('SubscriptionEndpointTests', 'ProxyOnlyReleaseTests', 'CoreP
     $exe = Join-Path $runtime "$name.exe"
     & $compiler /nologo "/out:$exe" (Join-Path $PSScriptRoot "$name.cs")
     if ($LASTEXITCODE -ne 0) { throw "$name compilation failed" }
-    & $exe (Join-Path $root 'ProxyZapret.exe')
+    if ($name -eq 'ProxyOnlyReleaseTests') { & $exe (Join-Path $root 'ProxyZapret.exe') $Version }
+    else { & $exe (Join-Path $root 'ProxyZapret.exe') }
     if ($LASTEXITCODE -ne 0) { throw "$name failed" }
 }
 $regression = Join-Path $runtime 'SubscriptionRegressionTests.exe'

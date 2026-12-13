@@ -120,8 +120,23 @@ namespace ProxyZapret
                     "invalid cache triggers fresh download and recovers two Hysteria2 nodes");
                 Check(File.ReadAllText(standardPath) == Valid, "fresh valid subscription persisted");
                 Check((bool)Call(controller, "TryLoadSubscriptionCache", new object[] { null }), "valid cache accepted");
-                Fetch(controller, "not a subscription", false);
-                Check(File.ReadAllText(standardPath) == Valid, "invalid refresh preserves last valid standard cache");
+                var newer = Convert.ToBase64String(Encoding.UTF8.GetBytes("hysteria2://test@new-backup.example:7443/?sni=new-backup.example"));
+                var updated = Fetch(controller, newer, true);
+                Check(((List<Dictionary<string, object>>)Call(controller, "GetManagedNodes", updated)).Single()["server"].Equals("new-backup.example"),
+                    "startup fetches a replacement even when cached profiles are still valid");
+                var closed = new TcpListener(IPAddress.Loopback, 0);
+                closed.Start();
+                var unavailable = "http://127.0.0.1:" + ((IPEndPoint)closed.LocalEndpoint).Port + "/subscription";
+                closed.Stop();
+                var offlineSettings = new Dictionary<string, object> { { "subscriptionUrl", unavailable } };
+                var offline = Call(controller, "LoadSubscription", offlineSettings, true);
+                Check(((List<Dictionary<string, object>>)Call(controller, "GetManagedNodes", offline)).Single()["server"].Equals("new-backup.example"),
+                    "unavailable endpoint falls back to the last saved profiles");
+                File.WriteAllText(standardPath, Valid);
+                bool rejectedRefresh = false;
+                try { Fetch(controller, "not a subscription", false); }
+                catch (InvalidOperationException) { rejectedRefresh = true; }
+                Check(rejectedRefresh && File.ReadAllText(standardPath) == Valid, "invalid refresh never promotes stale profiles to fresh");
                 File.WriteAllText(jsonPath, "broken json");
                 Check((bool)Call(controller, "TryLoadSubscriptionCache", new object[] { null }), "valid URI cache survives corrupt JSON cache");
                 File.WriteAllText(standardPath, "broken base64");
@@ -166,6 +181,18 @@ namespace ProxyZapret
                     else if (rule.ContainsKey("outbound") && Convert.ToString(rule["outbound"]) == "direct") dnsDirect = true;
                 }
                 Check(dnsDirect, "ordinary DNS has explicit direct route");
+                var proxy = (WebProxy)Call(controller, "CreateReadinessProxy", config);
+                var probeRoute = (Dictionary<string, object>)((System.Collections.IList)route["rules"])[0];
+                Check(proxy.Address.IsLoopback && proxy.Credentials != null &&
+                    (string)probeRoute["outbound"] == "managed-auto", "readiness probe uses authenticated loopback with no direct route");
+                int attempts = 0;
+                Check((bool)Call(controller, "WaitForProxy", new Func<bool>(() => true),
+                    new Func<bool>(() => ++attempts == 2), 3000) && attempts == 2,
+                    "readiness retries a failed probe before reporting success");
+                attempts = 0;
+                Check(!(bool)Call(controller, "WaitForProxy", new Func<bool>(() => false),
+                    new Func<bool>(() => { attempts++; return true; }), 3000) && attempts == 0,
+                    "an exited core cannot pass readiness");
                 Console.WriteLine(passed + " subscription checks passed");
                 return 0;
             }
